@@ -15,9 +15,9 @@
 use crate::rules::StaticMaps;
 use aya::maps::{MapData, PerCpuArray};
 use silk_ebpf_common::{
-    DNS_PORT, DNS_TRACK_IDLE_NS, FlowKey, IPPROTO_UDP, NodeStats, StatsCounters,
-    FLOW_TRACK_IDLE_NS, NODE_STATS_LEN, TCP_CLOSE_GRACE_NS, TCP_STATE_CLOSING, VERDICT_BLOCK,
-    VERDICT_DIRECT, VERDICT_NODE_BASE, VERDICT_PROXY,
+    DNS_PORT, DNS_TRACK_IDLE_NS, FLOW_TRACK_IDLE_NS, FlowKey, IPPROTO_UDP, NODE_STATS_LEN,
+    NodeStats, StatsCounters, TCP_CLOSE_GRACE_NS, TCP_STATE_CLOSING, VERDICT_BLOCK, VERDICT_DIRECT,
+    VERDICT_NODE_BASE, VERDICT_PROXY,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -130,10 +130,16 @@ fn sweep(maps: &Arc<Mutex<StaticMaps>>) -> SweepResult {
     let temp_fail = now == 0;
     // 控制面用的是 tokio 的异步 Mutex；spawn_blocking 的线程上要用
     // blocking_lock()，在 async 上下文里调用它会 panic。
-    let mut guard = maps.blocking_lock();
+    //
+    // [修复] 旧实现整轮扫描（最多 65536 条流 × 若干次 bpf syscall）都攥着
+    // maps 锁，期间 DNS 引擎的 DOMAIN_ROUTE 发布和每条代理流的节点查询
+    // 都排队等待，表现为页面/视频周期性卡住一小会。现在只在收集 key 和
+    // 每批 SWEEP_BATCH 条处理时持锁，批与批之间放锁让出。
+    const SWEEP_BATCH: usize = 256;
 
     // 先收集 key：`keys()` 借的是不可变引用，不能与后面的 remove 同时持有。
-    let keys: Vec<FlowKey> = guard
+    let keys: Vec<FlowKey> = maps
+        .blocking_lock()
         .flow_track
         .keys()
         .filter_map(Result::ok)
@@ -143,43 +149,47 @@ fn sweep(maps: &Arc<Mutex<StaticMaps>>) -> SweepResult {
     let mut removed_closing = 0usize;
     let mut removed_dns = 0usize;
     if !temp_fail {
-        for key in &keys {
-            // get 失败（KeyNotFound）只说明扫描期间内核刚好删了它，忽略即可。
-            let Ok(entry) = guard.flow_track.get(key, 0) else {
-                continue;
-            };
-            // [方案七] 内核见过 FIN/RST 的流打上 TCP_STATE_CLOSING，用
-            // 5 s 短窗口回收；普通流仍是 120 s。
-            let closing = entry.tcp_state == TCP_STATE_CLOSING;
-            // [方案八] UDP/53 是短流：DNS 查询每次换源端口，一条查询就
-            // 占一条 FLOW_TRACK。用 10 s 窗口回收，避免高 QPS 下 65536
-            // 条表被 DNS 灌满、把正常代理流的回程 framing 挤掉。
-            // 对齐 honk is_short_lived_udp_traffic() 跳过 conntrack 的
-            // 意图；TCP/53 是长连接（一个连接多个查询），不适用。
-            let dns_short = !closing
-                && key.proto == IPPROTO_UDP
-                && (key.sport == DNS_PORT || key.dport == DNS_PORT);
-            let idle_ns = if closing {
-                TCP_CLOSE_GRACE_NS
-            } else if dns_short {
-                DNS_TRACK_IDLE_NS
-            } else {
-                FLOW_TRACK_IDLE_NS
-            };
-            if now.saturating_sub(entry.last_seen_ns) > idle_ns
-                && guard.flow_track.remove(key).is_ok()
-            {
-                removed += 1;
-                if closing {
-                    removed_closing += 1;
-                }
-                if dns_short {
-                    removed_dns += 1;
+        for batch in keys.chunks(SWEEP_BATCH) {
+            let mut guard = maps.blocking_lock();
+            for key in batch {
+                // get 失败（KeyNotFound）只说明扫描期间内核刚好删了它，忽略即可。
+                let Ok(entry) = guard.flow_track.get(key, 0) else {
+                    continue;
+                };
+                // [方案七] 内核见过 FIN/RST 的流打上 TCP_STATE_CLOSING，用
+                // 5 s 短窗口回收；普通流仍是 120 s。
+                let closing = entry.tcp_state == TCP_STATE_CLOSING;
+                // [方案八] UDP/53 是短流：DNS 查询每次换源端口，一条查询就
+                // 占一条 FLOW_TRACK。用 10 s 窗口回收，避免高 QPS 下 65536
+                // 条表被 DNS 灌满、把正常代理流的回程 framing 挤掉。
+                // 对齐 honk is_short_lived_udp_traffic() 跳过 conntrack 的
+                // 意图；TCP/53 是长连接（一个连接多个查询），不适用。
+                let dns_short = !closing
+                    && key.proto == IPPROTO_UDP
+                    && (key.sport == DNS_PORT || key.dport == DNS_PORT);
+                let idle_ns = if closing {
+                    TCP_CLOSE_GRACE_NS
+                } else if dns_short {
+                    DNS_TRACK_IDLE_NS
+                } else {
+                    FLOW_TRACK_IDLE_NS
+                };
+                if now.saturating_sub(entry.last_seen_ns) > idle_ns
+                    && guard.flow_track.remove(key).is_ok()
+                {
+                    removed += 1;
+                    if closing {
+                        removed_closing += 1;
+                    }
+                    if dns_short {
+                        removed_dns += 1;
+                    }
                 }
             }
         }
     }
 
+    let guard = maps.blocking_lock();
     let stats = aggregate(&guard.datapath_stats);
     let nodes = aggregate_nodes(&guard.node_stats);
     (

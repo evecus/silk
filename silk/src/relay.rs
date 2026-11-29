@@ -19,6 +19,7 @@ use crate::outbound::{BoxStream, Nodes, UdpUpstream};
 use crate::rules::{SharedRules, StaticMaps, Verdict};
 use crate::sniffer;
 use anyhow::{Context, Result};
+use silk_ebpf_common::DNS_PORT;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
@@ -27,7 +28,6 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
-use silk_ebpf_common::DNS_PORT;
 
 /// Shared state for TCP flows.
 pub struct TcpCtx {
@@ -385,48 +385,56 @@ async fn run_udp_worker(
     // recvmsg(RECVORIGDSTADDR), which has no tokio equivalent. Datagrams are
     // forwarded to the async dispatcher over a channel.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UdpEvent>();
-    std::thread::Builder::new().name(format!("udp-recv-{id}")).spawn({
-        use std::os::fd::AsRawFd;
-        move || {
-            // One buffer for the thread's lifetime: allocating + zeroing 64 KiB
-            // per datagram dominated CPU on UDP-heavy traffic (QUIC, calls).
-            let mut buf = vec![0u8; 65535];
-            let mut errs = 0u32;
-            loop {
-                match unsafe { recv_orig_dst_blocking(sock.as_raw_fd(), &mut buf) } {
-                    Ok((n, client, orig)) => {
-                        errs = 0;
-                        let payload = buf[..n].to_vec();
-                        if tx
-                            .send(UdpEvent {
-                                payload,
-                                client,
-                                orig,
-                            })
-                            .is_err()
-                        {
-                            break; // dispatcher gone: shut down
+    std::thread::Builder::new()
+        .name(format!("udp-recv-{id}"))
+        .spawn({
+            use std::os::fd::AsRawFd;
+            move || {
+                // One buffer for the thread's lifetime: allocating + zeroing 64 KiB
+                // per datagram dominated CPU on UDP-heavy traffic (QUIC, calls).
+                let mut buf = vec![0u8; 65535];
+                let mut errs = 0u32;
+                loop {
+                    match unsafe { recv_orig_dst_blocking(sock.as_raw_fd(), &mut buf) } {
+                        Ok((n, client, orig)) => {
+                            errs = 0;
+                            let payload = buf[..n].to_vec();
+                            if tx
+                                .send(UdpEvent {
+                                    payload,
+                                    client,
+                                    orig,
+                                })
+                                .is_err()
+                            {
+                                break; // dispatcher gone: shut down
+                            }
                         }
-                    }
-                    Err(e) => {
-                        errs = errs.saturating_add(1);
-                        if errs <= 3 {
-                            tracing::warn!(error = %e, "udp recvmsg");
+                        Err(e) => {
+                            errs = errs.saturating_add(1);
+                            if errs <= 3 {
+                                tracing::warn!(error = %e, "udp recvmsg");
+                            }
+                            // A persistent error must not turn this into a busy loop.
+                            std::thread::sleep(Duration::from_millis(if errs > 3 {
+                                200
+                            } else {
+                                10
+                            }));
                         }
-                        // A persistent error must not turn this into a busy loop.
-                        std::thread::sleep(Duration::from_millis(if errs > 3 {
-                            200
-                        } else {
-                            10
-                        }));
                     }
                 }
             }
-        }
-    })?;
+        })?;
 
-    let flows: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), Arc<UdpFlow>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    // Flow table: key -> sender into that flow's own task. The dispatcher
+    // below only does a short, non-awaiting table lookup + `try_send`; flow
+    // setup (SOCKS5 ASSOCIATE / Hysteria2 session / VLESS dial, which can take
+    // several RTTs or a whole handshake timeout) runs inside the per-flow task.
+    // Previously setup was awaited right here with the table lock held, so one
+    // slow new flow stalled every other datagram on this socket (all other
+    // QUIC flows of the page included) and clients saw seconds of nothing.
+    let flows: Arc<UdpTable> = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
     while let Some(ev) = rx.recv().await {
         let UdpEvent {
@@ -448,42 +456,91 @@ async fn run_udp_worker(
             continue;
         }
 
-        let flow = {
-            let mut table = flows.lock().await;
-            if let Some(f) = table.get(&key) {
-                f.clone()
-            } else {
-                let flow = match create_udp_flow(&ctx, key, &payload).await {
-                    Ok(Some(f)) => Arc::new(f),
-                    // Blocked, or a stale fake address: drop the datagram.
-                    Ok(None) => continue,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "udp flow setup");
-                        continue;
-                    }
-                };
-                table.insert(key, flow.clone());
-                // One pump per flow: reads the SOCKS5 relay endpoint and
-                // emits replies from the silkns reply socket. Exits on idle.
-                let pump_flow = flow.clone();
+        let mut payload = Some(payload);
+        {
+            let mut table = flows.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = table.get(&key) {
+                match tx.try_send(payload.take().unwrap()) {
+                    Ok(()) => {}
+                    // Queue full (flow still being set up / slow upstream):
+                    // drop, as a congested UDP path would.
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => continue,
+                    // The flow task has ended but not removed itself yet:
+                    // start a fresh flow with this datagram.
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(p)) => payload = Some(p),
+                }
+            }
+            if let Some(first) = payload.take() {
+                let (tx, frx) = tokio::sync::mpsc::channel::<Vec<u8>>(UDP_FLOW_QUEUE);
+                // Fresh channel: cannot be full.
+                let _ = tx.try_send(first);
+                table.insert(key, tx.clone());
+                let ctx = ctx.clone();
                 let table_ref = flows.clone();
                 tokio::spawn(async move {
-                    let idle = pump_udp_replies(pump_flow).await;
-                    table_ref.lock().await.remove(&key);
-                    if let Err(e) = idle {
-                        tracing::debug!(error = %e, "udp pump ended");
+                    if let Err(e) = run_udp_flow(&ctx, key, frx).await {
+                        tracing::debug!(error = %e, "udp flow ended");
+                    }
+                    let mut t = table_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    // Only remove our own entry: a newer flow may already have
+                    // replaced it under the same key.
+                    if t.get(&key).is_some_and(|cur| cur.same_channel(&tx)) {
+                        t.remove(&key);
                     }
                 });
-                flow
             }
-        };
-
-        // Forward through the outbound relay channel.
-        if let Err(e) = flow.upstream.send(&payload, orig, flow.domain.as_deref()).await {
-            tracing::warn!(error = %e, "udp upstream send");
         }
     }
     Ok(())
+}
+
+/// Per-socket flow table; the lock is never held across an `.await`.
+type UdpTable =
+    std::sync::Mutex<HashMap<(SocketAddr, SocketAddr), tokio::sync::mpsc::Sender<Vec<u8>>>>;
+
+/// Datagrams buffered per flow while it is being set up / sent upstream.
+const UDP_FLOW_QUEUE: usize = 256;
+
+/// One UDP flow's lifetime: set it up from its first datagram, then forward
+/// client datagrams upstream while the reply pump runs. Returns when setup
+/// fails / the flow is dropped (blocked name), or the upstream goes idle.
+async fn run_udp_flow(
+    ctx: &UdpCtx,
+    key: (SocketAddr, SocketAddr),
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    let (_, orig) = key;
+    let Some(first) = rx.recv().await else {
+        return Ok(());
+    };
+    let flow = match create_udp_flow(ctx, key, &first).await? {
+        Some(f) => Arc::new(f),
+        // Blocked, or a stale fake address: drop the flow.
+        None => return Ok(()),
+    };
+    // Emits replies from the silkns reply socket; ends on idle / error.
+    let mut pump = Box::pin(pump_udp_replies(flow.clone()));
+    if let Err(e) = flow
+        .upstream
+        .send(&first, orig, flow.domain.as_deref())
+        .await
+    {
+        tracing::warn!(error = %e, "udp upstream send");
+    }
+    drop(first);
+    loop {
+        tokio::select! {
+            res = &mut pump => return res,
+            msg = rx.recv() => match msg {
+                Some(payload) => {
+                    if let Err(e) = flow.upstream.send(&payload, orig, flow.domain.as_deref()).await {
+                        tracing::warn!(error = %e, "udp upstream send");
+                    }
+                }
+                None => return Ok(()),
+            },
+        }
+    }
 }
 
 /// Set up the relay for a new UDP flow; `first` is its first datagram.
@@ -552,7 +609,11 @@ async fn create_udp_flow(
     };
     let (node_idx, outbound) = ctx.nodes.pick(named_node.or(kernel_node), ctx.default)?;
     // Only a name we are sure of is dialled; no DNS-memory guess for UDP.
-    let dial_name = if fake || ctx.dial_by_domain { domain } else { None };
+    let dial_name = if fake || ctx.dial_by_domain {
+        domain
+    } else {
+        None
+    };
     tracing::debug!(%client, %orig, name = ?dial_name, node = ctx.nodes.name(node_idx), "udp proxy flow");
     Ok(Some(UdpFlow {
         upstream: outbound.udp_session().await?,
