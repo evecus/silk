@@ -110,13 +110,20 @@ impl Rules {
                     let n_exact = loaded.exact.as_ref().map(|s| s.len()).unwrap_or(0);
                     let n_suf = loaded.suffix.as_ref().map(|s| s.len()).unwrap_or(0);
                     domain_rule_count += n_exact + n_suf;
-                    tracing::info!(
-                        ruleset = crate::logsafe::file_label(&rule.value),
-                        exact = n_exact,
-                        suffix = n_suf,
-                        verdict = %rule.verdict,
-                        "loaded binary domain ruleset"
-                    );
+                    if n_exact + n_suf > 0 {
+                        tracing::info!(
+                            ruleset = crate::logsafe::file_label(&rule.value),
+                            exact = n_exact,
+                            suffix = n_suf,
+                            verdict = %rule.verdict,
+                            "loaded binary domain ruleset"
+                        );
+                    } else {
+                        tracing::debug!(
+                            ruleset = crate::logsafe::file_label(&rule.value),
+                            "binary ruleset has no domains"
+                        );
+                    }
                     binary_sets.push(BinaryDomainSet {
                         exact: loaded.exact,
                         suffix: loaded.suffix,
@@ -295,6 +302,8 @@ pub struct StaticMaps {
     pub port_route: HashMap<MapData, u16, RouteEntry>,
     /// cgroup v2 id -> CGROUP_MODE_* (kept fresh by `cgroup.rs`).
     pub cgroup_rules: HashMap<MapData, u64, u8>,
+    /// socket owner uid -> UID_MODE_* (written once by `uid.rs`).
+    pub uid_rules: HashMap<MapData, u32, u8>,
     /// Capture-time flow records; userspace reads the node verdict from it.
     pub flow_track: HashMap<MapData, FlowKey, TrackEntry>,
     pub cidr_v4: aya::maps::lpm_trie::LpmTrie<MapData, [u8; 4], RouteEntry>,

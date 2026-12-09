@@ -222,6 +222,27 @@ no rule is configured. Needs cgroup v2 and a kernel with `CONFIG_CGROUPS`. Put
 a program in a cgroup with a systemd unit or
 `systemd-run --scope -p Slice=... <cmd>`.
 
+## Per-user policy (uid)
+
+`uids:` does the same by the **owner uid of the socket** — handy for "everything
+user X runs goes through node Y" without touching cgroups. Entries are numeric
+uids or user names (resolved once at startup):
+
+```yaml
+uids:
+  bypass: [0, chrony]     # never captured, always direct
+  hy2:    [1000, alice]   # public destinations forced through node hy2
+```
+
+The eBPF side calls `bpf_get_socket_uid()`, so the same limits as cgroup rules
+apply: only host-originated traffic is affected (forwarded LAN packets have no
+local socket), local/private destinations keep their normal verdict, and
+`block` still blocks. A uid may appear under one mode only. When both a cgroup
+rule and a uid rule match, **the cgroup rule wins**. There is no gid matching:
+the kernel offers no socket-gid helper at this hook. The uid map is written once
+at startup (a config reload does not change it); each rule is logged at `info`
+as `uid rule written to kernel`.
+
 ## Nodes
 
 `nodes:` is a list; `type` selects the protocol, `name` is unique and is what

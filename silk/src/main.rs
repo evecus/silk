@@ -29,6 +29,7 @@ mod sniffer;
 mod socks5;
 mod store;
 mod vless;
+mod uid;
 mod wan_watch;
 
 use anyhow::{Context, Result};
@@ -251,6 +252,10 @@ async fn main() -> Result<()> {
     );
     if !config.cgroup_rules().is_empty() {
         cgroup::start(&config.cgroup_rules(), &node_names, maps.clone()).await?;
+    }
+    let uid_rules = config.uid_rules()?;
+    if !uid_rules.is_empty() {
+        uid::start(&uid_rules, &node_names, &maps).await?;
     }
 
     let names = Arc::new(names::NameCache::new());

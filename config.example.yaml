@@ -203,6 +203,13 @@ cgroups:
     - qbittorrent                            # == system.slice/qbittorrent.service
     - machine.slice/docker-abc123.scope
 
+# 按用户(socket 属主 uid)豁免/强制,仅本机流量。写法同 cgroups:键是 bypass 或 节点名,
+# 值是 uid 数字或用户名(启动时解析)。同一个 uid 只能出现在一组里;
+# 同时命中 cgroup 规则和 uid 规则时,cgroup 规则优先。没有 gid 匹配。
+# uids:
+#   bypass: [0, chrony]                      # 永不被捕获,始终直连
+#   hy2: [1000, alice]                       # 公网流量强制走节点 hy2
+
 # 规则按处理方式分组,每条一行 "kind,value,verdict",从上到下匹配,首条命中即止。
 # verdict 可以是 direct / block / 节点名字:
 #   direct 和 block 在内核态就处理了;节点名字的流量进用户态,由该节点转发。

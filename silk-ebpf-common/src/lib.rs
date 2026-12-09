@@ -57,6 +57,10 @@ pub const fn verdict_is_proxy(v: u8) -> bool {
 /// except local/private destinations is then forced through that node,
 /// whatever the CIDR/domain/port rules say (block wins).
 pub const CGROUP_MODE_BYPASS: u8 = 1;
+/// Per-uid policy for host-originated traffic (`UID_RULES`): same encoding as
+/// the cgroup modes (`CGROUP_MODE_BYPASS` or a node verdict). A matching
+/// cgroup rule takes precedence over the uid rule.
+pub const UID_MODE_BYPASS: u8 = CGROUP_MODE_BYPASS;
 /// Deepest cgroup hierarchy level searched for a matching ancestor rule.
 pub const CGROUP_MAX_DEPTH: i32 = 12;
 
@@ -142,6 +146,9 @@ pub struct Param {
     /// Non-zero when any cgroup rule is configured (skips the per-packet
     /// cgroup lookup otherwise).
     pub cgroup_rules: u8,
+    /// Non-zero when any uid rule is configured (skips the per-packet
+    /// uid lookup otherwise).
+    pub uid_rules: u8,
     /// 1 = 启用每流判决缓存（FLOW_DECISION）；0 = 每包重判，便于排查规则问题。
     pub flow_cache: u8,
     /// 每族并行 UDP 监听 socket 数（1..=UDP_LISTENER_MAX）。sk_lookup 用它
@@ -152,7 +159,7 @@ pub struct Param {
     /// 修复），由用户态按内核版本决定；只用于 ingress，egress 不支持。
     pub use_redirect_peer: u8,
     /// 显式填充：Pod 载荷不允许隐式 padding（honk datapath.md 的 ABI 约束）。
-    pub _pad: [u8; 2],
+    pub _pad: u8,
     /// 每源每秒新流预算（0 = 关闭）。仅作用于 LAN ingress 的缓存未命中
     /// 包，豁免 DNS 与分片；对齐 honk 的 NEW_FLOW_LIMIT_PER_CPU_SECOND。
     pub new_flow_limit: u32,
@@ -170,10 +177,11 @@ impl Param {
         default_verdict: VERDICT_PROXY,
         dns_hijack: 1,
         cgroup_rules: 0,
+        uid_rules: 0,
         flow_cache: 1,
         udp_workers: UDP_LISTENER_MAX as u8,
         use_redirect_peer: 0,
-        _pad: [0; 2],
+        _pad: 0,
         new_flow_limit: NEW_FLOW_LIMIT_DEFAULT,
         mark: TPROXY_MARK,
     };

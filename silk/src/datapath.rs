@@ -500,13 +500,14 @@ pub fn load_and_attach(
         default_verdict: crate::rules::Verdict::parse(&config.general.default, &config.node_names())?.to_u8(),
         dns_hijack: 1,
         cgroup_rules: u8::from(!config.cgroup_rules().is_empty()),
+        uid_rules: u8::from(!config.uids.values().all(|v| v.is_empty())),
         // [方案一] 每流缓存开关；[方案二] 哈希模数，须与 listener::create
         // 实际发布的槽位数一致（同一个 clamp）。
         flow_cache: u8::from(config.general.flow_cache),
         udp_workers: config.general.udp_workers.clamp(1, UDP_LISTENER_MAX as u8),
         // [方案十二] 只影响 LAN ingress；WAN egress 不支持 peer redirect。
         use_redirect_peer: u8::from(lan.is_some() && redirect_peer_enabled(config)),
-        _pad: [0; 2],
+        _pad: 0,
         // [方案六] 0 = 关闭新流限速，整条路径在 TC 里短路返回。
         new_flow_limit: config.general.new_flow_limit,
         // Steering mark：内核打 mark / 校验 cb[0] 与用户态 fwmark rule 同源。
@@ -599,6 +600,7 @@ pub fn load_and_attach(
         domain_route: HashMap::try_from(take_map(&mut ebpf, "DOMAIN_ROUTE")?)?,
         port_route: HashMap::try_from(take_map(&mut ebpf, "PORT_ROUTE")?)?,
         cgroup_rules: HashMap::try_from(take_map(&mut ebpf, "CGROUP_RULES")?)?,
+        uid_rules: HashMap::try_from(take_map(&mut ebpf, "UID_RULES")?)?,
         flow_track: HashMap::try_from(take_map(&mut ebpf, "FLOW_TRACK")?)?,
         cidr_v4: LpmTrie::try_from(take_map(&mut ebpf, "CIDR_V4")?)?,
         cidr_v6: LpmTrie::try_from(take_map(&mut ebpf, "CIDR_V6")?)?,

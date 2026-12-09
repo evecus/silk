@@ -28,6 +28,11 @@ pub struct Config {
     /// grouped by mode: `bypass | <node name>: [path, ...]`.
     #[serde(default)]
     pub cgroups: BTreeMap<String, Vec<String>>,
+    /// Optional per-user policy by socket owner uid (host traffic only),
+    /// grouped by mode: `bypass | <node name>: [uid | user name, ...]`.
+    /// A matching `cgroups` rule wins over a uid rule.
+    #[serde(default)]
+    pub uids: BTreeMap<String, Vec<UidSpec>>,
     /// `"kind,value,verdict"` lines, first match wins.
     #[serde(default)]
     pub rules: Vec<Rule>,
@@ -43,7 +48,73 @@ pub struct CgroupRule {
     pub mode: String,
 }
 
+/// A `uids:` entry: a numeric uid or a user name (resolved at startup).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum UidSpec {
+    Num(u32),
+    Name(String),
+}
+
+/// One per-uid policy.
+#[derive(Debug, Clone)]
+pub struct UidRule {
+    pub uid: u32,
+    /// "bypass" (alias "direct") or a node name.
+    pub mode: String,
+}
+
+fn lookup_user(name: &str) -> Result<u32> {
+    let c = std::ffi::CString::new(name).context("user name contains NUL")?;
+    let mut buf = vec![0u8; 1024];
+    loop {
+        // SAFETY: plain libc call; every pointer outlives it.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwnam_r(c.as_ptr(), &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res)
+        };
+        if rc == libc::ERANGE && buf.len() < (1 << 20) {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        if rc != 0 || res.is_null() {
+            bail!("unknown user {name:?}");
+        }
+        return Ok(pwd.pw_uid);
+    }
+}
+
+impl UidSpec {
+    pub fn resolve(&self) -> Result<u32> {
+        let uid = match self {
+            UidSpec::Num(n) => *n,
+            UidSpec::Name(s) => match s.trim().parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => lookup_user(s.trim())?,
+            },
+        };
+        // (uid_t)-1 is "no uid" in the kernel.
+        if uid == u32::MAX {
+            bail!("invalid uid {uid}");
+        }
+        Ok(uid)
+    }
+}
+
 impl Config {
+    /// Per-uid rules with user names resolved to numeric uids.
+    pub fn uid_rules(&self) -> Result<Vec<UidRule>> {
+        let mut out = Vec::new();
+        for (mode, specs) in &self.uids {
+            for s in specs {
+                let uid = s.resolve().with_context(|| format!("uids[{}]", mode.trim()))?;
+                out.push(UidRule { uid, mode: mode.trim().to_string() });
+            }
+        }
+        Ok(out)
+    }
+
     /// Node names in config order (the index is the node id).
     pub fn node_names(&self) -> Vec<String> {
         self.nodes.iter().map(|n| n.name().trim().to_string()).collect()
@@ -489,6 +560,11 @@ impl RulesetReport {
     /// Log this source's contribution; `what` says how far it got
     /// (`written to kernel` / `committed to kernel`).
     pub fn log(&self, what: &str) {
+        // A domain-only ruleset has nothing for the kernel: keep it quiet.
+        if self.ipv4 + self.ipv6 == 0 {
+            tracing::debug!(ruleset = %self.name, "no ip entries for the kernel");
+            return;
+        }
         tracing::info!(
             ruleset = %self.name,
             format = self.format,
@@ -716,6 +792,23 @@ pub fn validate(config: &Config) -> Result<()> {
         }
     }
 
+    let mut uid_modes: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
+    for (mode, specs) in &config.uids {
+        let m = mode.trim();
+        if !(m.eq_ignore_ascii_case("bypass") || seen.contains(m)) {
+            bail!("uids[{m}]: unknown mode/node (expected bypass or a node name)");
+        }
+        for s in specs {
+            let uid = s.resolve().with_context(|| format!("uids[{m}]"))?;
+            // The same uid under two modes would be ambiguous.
+            if let Some(prev) = uid_modes.insert(uid, m)
+                && prev != m
+            {
+                bail!("uids: {uid} is listed under both {prev:?} and {m:?}");
+            }
+        }
+    }
+
     // Parses upstream / remote / default (schemes, ports, hostnames).
     crate::dnsup::DnsSpec::from_config(&config.dns)?;
 
@@ -824,6 +917,37 @@ rules:
         let cg = c.cgroup_rules();
         assert!(cg.iter().any(|r| r.path == "system.slice/qbittorrent.service" && r.mode == "hy2"));
         assert!(cg.iter().any(|r| r.path == "system.slice/frps.service" && r.mode == "bypass"));
+    }
+
+    #[test]
+    fn uids_grouped_by_mode() {
+        let base = "general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\nnodes:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
+        let c = parse(&format!("{base}uids:\n  bypass: [0, '998']\n  hy2: [1000, root2]\n")).err();
+        // `root2` is not a user: the whole config is rejected, naming the section.
+        assert!(format!("{:#}", c.unwrap()).contains("uids[hy2]"));
+
+        let c = parse(&format!("{base}uids:\n  bypass: [999, '998']\n  hy2: [1000, root]\n")).unwrap();
+        let r = c.uid_rules().unwrap();
+        assert!(r.iter().any(|x| x.uid == 998 && x.mode == "bypass"));
+        assert!(r.iter().any(|x| x.uid == 1000 && x.mode == "hy2"));
+        assert!(r.iter().any(|x| x.uid == 0 && x.mode == "hy2")); // `root`
+    }
+
+    #[test]
+    fn uids_conflicts_and_bad_modes() {
+        let base = "general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\nnodes:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
+        // Same uid under two modes (once by number, once by name).
+        assert!(parse(&format!("{base}uids:\n  bypass: [0]\n  hy2: [root]\n")).is_err());
+        // Unknown mode / node.
+        assert!(parse(&format!("{base}uids:\n  nope: [1000]\n")).is_err());
+        // Not a list.
+        assert!(parse(&format!("{base}uids:\n  hy2: 1000\n")).is_err());
+        // (uid_t)-1 is not a uid.
+        assert!(parse(&format!("{base}uids:\n  hy2: [4294967295]\n")).is_err());
+        // Same uid twice under one mode is harmless.
+        assert!(parse(&format!("{base}uids:\n  hy2: [1000, '1000']\n")).is_ok());
+        // No uids section at all.
+        assert!(parse(base).unwrap().uid_rules().unwrap().is_empty());
     }
 
     #[test]

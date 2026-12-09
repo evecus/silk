@@ -28,7 +28,7 @@
 use crate::action::{TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC, Verdict};
 use crate::fragment;
 use crate::maps::{
-    cgroup_mode, datapath_ready, is_control_plane_socket, route_generation, FLOW_DECISION,
+    cgroup_mode, datapath_ready, is_control_plane_socket, route_generation, uid_mode, FLOW_DECISION,
     FLOW_TRACK, PARAM,
 };
 use crate::observability;
@@ -77,11 +77,18 @@ fn do_capture(ctx: &TcContext, from_wan: u8, link: u8) -> Verdict {
         return Ok(TC_ACT_OK);
     }
     // Per-process policy: only host-originated packets carry a socket (and so
-    // a cgroup); forwarded LAN traffic never matches.
+    // a cgroup / owner uid); forwarded LAN traffic never matches. The cgroup
+    // rule is the more specific one and wins; the uid rule is the fallback.
     let param = PARAM.load();
     let mut forced_node = 0u8;
-    if from_wan == 1 && param.cgroup_rules != 0 {
-        let mode = cgroup_mode(ctx.skb.skb);
+    if from_wan == 1 {
+        let mut mode = 0u8;
+        if param.cgroup_rules != 0 {
+            mode = cgroup_mode(ctx.skb.skb);
+        }
+        if mode == 0 && param.uid_rules != 0 {
+            mode = uid_mode(ctx.skb.skb);
+        }
         if mode == CGROUP_MODE_BYPASS {
             return Ok(TC_ACT_OK);
         }

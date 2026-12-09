@@ -28,6 +28,18 @@ struct Entry {
     id: Option<u64>,
 }
 
+/// Map value for a rule mode: `bypass` / `direct` or a node name. Shared with
+/// the uid rules (`uid.rs`), which use the same encoding.
+pub(crate) fn parse_mode(what: &str, mode: &str, nodes: &[String]) -> Result<u8> {
+    if mode.eq_ignore_ascii_case("bypass") || mode.eq_ignore_ascii_case("direct") {
+        return Ok(CGROUP_MODE_BYPASS);
+    }
+    match crate::rules::Verdict::parse(mode, nodes) {
+        Ok(crate::rules::Verdict::Node(i)) => Ok(crate::rules::Verdict::Node(i).to_u8()),
+        _ => anyhow::bail!("{what}: unknown mode `{mode}` (expected bypass or a node name)"),
+    }
+}
+
 pub struct CgroupWatcher {
     entries: Vec<Entry>,
 }
@@ -47,18 +59,7 @@ impl CgroupWatcher {
         let root = cgroup_root()?;
         let mut entries = Vec::new();
         for r in rules {
-            let mode = if r.mode.eq_ignore_ascii_case("bypass") || r.mode.eq_ignore_ascii_case("direct") {
-                CGROUP_MODE_BYPASS
-            } else {
-                match crate::rules::Verdict::parse(&r.mode, nodes) {
-                    Ok(crate::rules::Verdict::Node(i)) => crate::rules::Verdict::Node(i).to_u8(),
-                    _ => anyhow::bail!(
-                        "cgroup {}: unknown mode `{}` (expected bypass or a node name)",
-                        r.path,
-                        r.mode
-                    ),
-                }
-            };
+            let mode = parse_mode(&format!("cgroup {}", r.path), &r.mode, nodes)?;
             let p = Path::new(&r.path);
             let path = if p.starts_with(&root) {
                 p.to_path_buf()
