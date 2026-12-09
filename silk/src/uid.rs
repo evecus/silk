@@ -1,4 +1,4 @@
-//! Per-user policy by socket owner uid: write the `uids:` rules into the
+//! Per-user policy by socket owner uid: write the `user:` rules into the
 //! kernel's `UID_RULES` map.
 //!
 //! The eBPF side asks `bpf_get_socket_uid()` for the uid that owns the

@@ -224,12 +224,12 @@ a program in a cgroup with a systemd unit or
 
 ## Per-user policy (uid)
 
-`uids:` does the same by the **owner uid of the socket** — handy for "everything
+`user:` does the same by the **owner uid of the socket** — handy for "everything
 user X runs goes through node Y" without touching cgroups. Entries are numeric
 uids or user names (resolved once at startup):
 
 ```yaml
-uids:
+user:
   bypass: [0, chrony]     # never captured, always direct
   hy2:    [1000, alice]   # public destinations forced through node hy2
 ```

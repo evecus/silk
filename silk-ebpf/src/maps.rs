@@ -138,7 +138,7 @@ const _: () = assert!(LISTEN_SLOTS == 10);
 pub static CGROUP_RULES: HashMap<u64, u8, 1024, 0> = HashMap::new();
 
 /// socket owner uid -> UID_MODE_* for host-originated traffic. Filled once by
-/// userspace from `uids:`. A matching cgroup rule wins over a uid rule.
+/// userspace from `user:`. A matching cgroup rule wins over a uid rule.
 #[btf_map]
 pub static UID_RULES: HashMap<u32, u8, 1024, 0> = HashMap::new();
 

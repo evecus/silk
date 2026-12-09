@@ -29,9 +29,10 @@ pub struct Config {
     #[serde(default)]
     pub cgroups: BTreeMap<String, Vec<String>>,
     /// Optional per-user policy by socket owner uid (host traffic only),
-    /// grouped by mode: `bypass | <node name>: [uid | user name, ...]`.
-    /// A matching `cgroups` rule wins over a uid rule.
-    #[serde(default)]
+    /// written as `user:` in the config and grouped by mode:
+    /// `bypass | <node name>: [uid | user name, ...]`.
+    /// A matching `cgroups` rule wins over a user rule.
+    #[serde(default, rename = "user")]
     pub uids: BTreeMap<String, Vec<UidSpec>>,
     /// `"kind,value,verdict"` lines, first match wins.
     #[serde(default)]
@@ -48,7 +49,7 @@ pub struct CgroupRule {
     pub mode: String,
 }
 
-/// A `uids:` entry: a numeric uid or a user name (resolved at startup).
+/// A `user:` entry: a numeric uid or a user name (resolved at startup).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum UidSpec {
@@ -108,7 +109,7 @@ impl Config {
         let mut out = Vec::new();
         for (mode, specs) in &self.uids {
             for s in specs {
-                let uid = s.resolve().with_context(|| format!("uids[{}]", mode.trim()))?;
+                let uid = s.resolve().with_context(|| format!("user[{}]", mode.trim()))?;
                 out.push(UidRule { uid, mode: mode.trim().to_string() });
             }
         }
@@ -796,15 +797,15 @@ pub fn validate(config: &Config) -> Result<()> {
     for (mode, specs) in &config.uids {
         let m = mode.trim();
         if !(m.eq_ignore_ascii_case("bypass") || seen.contains(m)) {
-            bail!("uids[{m}]: unknown mode/node (expected bypass or a node name)");
+            bail!("user[{m}]: unknown mode/node (expected bypass or a node name)");
         }
         for s in specs {
-            let uid = s.resolve().with_context(|| format!("uids[{m}]"))?;
+            let uid = s.resolve().with_context(|| format!("user[{m}]"))?;
             // The same uid under two modes would be ambiguous.
             if let Some(prev) = uid_modes.insert(uid, m)
                 && prev != m
             {
-                bail!("uids: {uid} is listed under both {prev:?} and {m:?}");
+                bail!("user: {uid} is listed under both {prev:?} and {m:?}");
             }
         }
     }
@@ -922,11 +923,11 @@ rules:
     #[test]
     fn uids_grouped_by_mode() {
         let base = "general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\nnodes:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
-        let c = parse(&format!("{base}uids:\n  bypass: [0, '998']\n  hy2: [1000, root2]\n")).err();
+        let c = parse(&format!("{base}user:\n  bypass: [0, '998']\n  hy2: [1000, root2]\n")).err();
         // `root2` is not a user: the whole config is rejected, naming the section.
-        assert!(format!("{:#}", c.unwrap()).contains("uids[hy2]"));
+        assert!(format!("{:#}", c.unwrap()).contains("user[hy2]"));
 
-        let c = parse(&format!("{base}uids:\n  bypass: [999, '998']\n  hy2: [1000, root]\n")).unwrap();
+        let c = parse(&format!("{base}user:\n  bypass: [999, '998']\n  hy2: [1000, root]\n")).unwrap();
         let r = c.uid_rules().unwrap();
         assert!(r.iter().any(|x| x.uid == 998 && x.mode == "bypass"));
         assert!(r.iter().any(|x| x.uid == 1000 && x.mode == "hy2"));
@@ -937,15 +938,15 @@ rules:
     fn uids_conflicts_and_bad_modes() {
         let base = "general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\nnodes:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
         // Same uid under two modes (once by number, once by name).
-        assert!(parse(&format!("{base}uids:\n  bypass: [0]\n  hy2: [root]\n")).is_err());
+        assert!(parse(&format!("{base}user:\n  bypass: [0]\n  hy2: [root]\n")).is_err());
         // Unknown mode / node.
-        assert!(parse(&format!("{base}uids:\n  nope: [1000]\n")).is_err());
+        assert!(parse(&format!("{base}user:\n  nope: [1000]\n")).is_err());
         // Not a list.
-        assert!(parse(&format!("{base}uids:\n  hy2: 1000\n")).is_err());
+        assert!(parse(&format!("{base}user:\n  hy2: 1000\n")).is_err());
         // (uid_t)-1 is not a uid.
-        assert!(parse(&format!("{base}uids:\n  hy2: [4294967295]\n")).is_err());
+        assert!(parse(&format!("{base}user:\n  hy2: [4294967295]\n")).is_err());
         // Same uid twice under one mode is harmless.
-        assert!(parse(&format!("{base}uids:\n  hy2: [1000, '1000']\n")).is_ok());
+        assert!(parse(&format!("{base}user:\n  hy2: [1000, '1000']\n")).is_ok());
         // No uids section at all.
         assert!(parse(base).unwrap().uid_rules().unwrap().is_empty());
     }
