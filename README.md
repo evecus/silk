@@ -284,6 +284,9 @@ Rules are `"kind,value,verdict"` lines under `rules:`, first match wins.
   # also accepts plain .list text; a trailing ".ars" on the output is dropped
   ```
   Then reference it as `binary,/etc/silk/cn-domain,<verdict>`.
+  The file's domain FSTs serve the DNS engine and its IPv4/IPv6 CIDR sections are
+  written to the kernel maps; the startup log shows one `ip ruleset written to
+  kernel` line per file with the entry counts.
 
 ## Requirements
 

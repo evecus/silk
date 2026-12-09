@@ -505,7 +505,9 @@ impl RulesetReport {
 /// - `source`: plain list **or** sing-box JSON. Domains stay as ordinary
 ///   domain rules (Vec match at runtime — **no FST built at startup**).
 ///   A file carrying the ARST magic is rewritten to `binary` (FST).
-/// - `binary`: passed through; the ARST magic is verified when it is loaded.
+/// - `binary`: the ARST file is kept for the domain FSTs (loaded by
+///   `rules.rs`) **and** its CIDR sections become ordinary `cidr` rules, so
+///   the IP part of the ruleset reaches the kernel maps like any other.
 ///
 /// Returns the expanded rules and how many IPv4 / IPv6 CIDR entries each
 /// ruleset (and the inline `cidr` rules) will put into the kernel.
@@ -514,7 +516,7 @@ pub fn expand_rules_report(config: &Config) -> Result<(Vec<Rule>, Vec<RulesetRep
     let mut reports: Vec<RulesetReport> = Vec::new();
     let mut inline: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
     for rule in &config.rules {
-        if rule.kind != "source" && rule.kind != "list" {
+        if !matches!(rule.kind.as_str(), "source" | "list" | "binary") {
             if rule.kind == "cidr" {
                 let e = inline.entry(rule.verdict.clone()).or_default();
                 if crate::rules::parse_v4_cidr(&rule.value).is_ok() {
@@ -530,6 +532,10 @@ pub fn expand_rules_report(config: &Config) -> Result<(Vec<Rule>, Vec<RulesetRep
 
         let raw = std::fs::read(&rule.value)
             .with_context(|| format!("read ruleset {}", rule.value))?;
+
+        if rule.kind == "binary" && !(raw.len() >= 4 && &raw[0..4] == b"ARST") {
+            bail!("binary ruleset {} is not an ARST file (use `source` for plain lists)", rule.value);
+        }
 
         if raw.len() >= 4 && &raw[0..4] == b"ARST" {
             out.push(Rule {
@@ -729,6 +735,39 @@ pub fn validate(config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `binary,<ars>,<verdict>` must put the ruleset's CIDRs into the kernel
+    /// rules too (it used to carry only the domain FSTs).
+    #[test]
+    fn binary_rule_imports_its_cidrs() {
+        let compiled = crate::ruleset::CompiledRuleSet {
+            ipv4_cidrs: vec![("1.0.1.0".parse().unwrap(), 24), ("1.0.2.0".parse().unwrap(), 23)],
+            ipv6_cidrs: vec![("2400:3200::".parse().unwrap(), 32)],
+            ..Default::default()
+        };
+        let mut data = Vec::new();
+        crate::ruleset::write_ars(&compiled, &mut data).unwrap();
+        let dir = std::env::temp_dir().join(format!("silk-binrule-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ip-cn");
+        std::fs::write(&file, &data).unwrap();
+
+        let mut cfg =
+            parse("general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
+        cfg.rules.push(Rule::parse(&format!("binary,{},direct", file.display())).unwrap());
+        let (rules, reports) = expand_rules_report(&cfg).unwrap();
+
+        assert_eq!(rules.iter().filter(|r| r.kind == "binary").count(), 1);
+        assert_eq!(rules.iter().filter(|r| r.kind == "cidr").count(), 3);
+        assert_eq!(reports.len(), 1);
+        assert_eq!((reports[0].name.as_str(), reports[0].format), ("ip-cn", "binary"));
+        assert_eq!((reports[0].ipv4, reports[0].ipv6), (2, 1));
+
+        // A plain list under `binary` is rejected, not silently misread.
+        std::fs::write(&file, "1.2.3.0/24\n").unwrap();
+        assert!(expand_rules_report(&cfg).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     const SAMPLE: &str = r#"
 general:
