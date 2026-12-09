@@ -29,7 +29,7 @@ impl CompiledRules {
     ///
     /// 只编译 cidr / port：domain 规则本来就是由 DNS 引擎在用户态按域名
     /// 匹配后发布成 DOMAIN_ROUTE（IP -> verdict），不进静态表。`source` /
-    /// `binary` 规则集由 `config::expand_rules` 先展开成普通规则行。
+    /// `binary` 规则集由 `config::expand_rules_report` 先展开成普通规则行。
     pub fn compile(config: &crate::config::Config, nodes: &[String]) -> Result<CompiledRules> {
         let (rules, reports) = crate::config::expand_rules_report(config)?;
         let mut out = CompiledRules {

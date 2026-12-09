@@ -473,16 +473,6 @@ pub fn parse(text: &str) -> Result<Config> {
     Ok(config)
 }
 
-/// Expand `source` rules into concrete cidr/domain rules.
-///
-/// - `source`: plain list **or** sing-box JSON. Domains stay as ordinary
-///   domain rules (Vec match at runtime — **no FST built at startup**).
-///   A file carrying the ARST magic is rewritten to `binary` (FST).
-/// - `binary`: passed through; the ARST magic is verified when it is loaded.
-pub fn expand_rules(config: &Config) -> Result<Vec<Rule>> {
-    expand_rules_report(config).map(|(rules, _)| rules)
-}
-
 /// What one rule source contributed to the kernel's CIDR (LPM) maps.
 #[derive(Debug, Clone)]
 pub struct RulesetReport {
@@ -510,8 +500,15 @@ impl RulesetReport {
     }
 }
 
-/// Like [`expand_rules`], and also reports how many IPv4 / IPv6 CIDR entries
-/// each ruleset (and the inline `cidr` rules) will put into the kernel.
+/// Expand `source` rules into concrete cidr/domain rules.
+///
+/// - `source`: plain list **or** sing-box JSON. Domains stay as ordinary
+///   domain rules (Vec match at runtime — **no FST built at startup**).
+///   A file carrying the ARST magic is rewritten to `binary` (FST).
+/// - `binary`: passed through; the ARST magic is verified when it is loaded.
+///
+/// Returns the expanded rules and how many IPv4 / IPv6 CIDR entries each
+/// ruleset (and the inline `cidr` rules) will put into the kernel.
 pub fn expand_rules_report(config: &Config) -> Result<(Vec<Rule>, Vec<RulesetReport>)> {
     let mut out = Vec::new();
     let mut reports: Vec<RulesetReport> = Vec::new();
