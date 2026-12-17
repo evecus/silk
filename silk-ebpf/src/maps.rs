@@ -222,7 +222,7 @@ pub fn cgroup_mode(skb: *mut aya_ebpf_bindings::bindings::__sk_buff) -> u8 {
 pub fn lan_mode(pkt: &Pkt) -> u8 {
     // L2 frames only: on L3 links (ARPHRD_RAWIP) the parser leaves smac at 0.
     if pkt.smac != [0u8; 6] {
-        if let Some(m) = LAN_MAC.get_ptr(&pkt.smac) {
+        if let Some(m) = LAN_MAC.get_ptr(pkt.smac) {
             let m = unsafe { *m };
             if m != 0 {
                 return m;
