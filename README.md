@@ -60,7 +60,8 @@ connections survive rule reloads, `FLOW_DECISION` eviction and DNS-driven
 2. `DOMAIN_ROUTE` — per-IP verdict published by the DNS engine
 3. CIDR longest-prefix match
 4. Port table
-5. `general.default`
+5. `route`'s `final` verdict (the catch-all; `direct` when no `final` entry is
+   written)
 
 A verdict is `direct`, `block` or a **node name**. `direct` → `TC_ACT_OK`
 and `block` → dropped, both entirely in the kernel. A node name is encoded as
@@ -164,8 +165,8 @@ silk, unwritable path), silk logs a warning and runs memory-only.
 ## Fake-IP
 
 `dns.fakeip` (off by default) makes the DNS engine answer `A` queries for
-names whose effective verdict is a **node** (a matching rule, else
-`general.default`) with an address from `range` (default `198.18.0.0/15`)
+names whose effective verdict is a **node** (a matching rule, else the
+`final` route entry) with an address from `range` (default `198.18.0.0/15`)
 instead of a real one. The range is routed to userspace by a kernel CIDR
 entry; the relay maps the destination back to the domain, re-runs the rules
 on it (the rule's node overrides the kernel's), and dials the exit by name —
@@ -198,55 +199,47 @@ no remote DNS round-trip delays the first packet.
 `general.log` sets the level: `off`, `error`, `warn`, `info` (default), `debug`
 or `trace`. A set `RUST_LOG` environment variable overrides it.
 
-## Per-process policy (cgroup v2)
+## Host (WAN) policy: per-process and per-user
 
-`cgroups:` groups cgroup v2 paths by mode — `bypass` (never captured) or a node
-name (public destinations forced through that node; `block` still blocks):
+`wan:` holds the policies for host-originated traffic, with two optional
+sub-keys — `cgroups` (per cgroup v2 path) and `user` (per socket-owner uid).
+Both group targets by mode — `bypass` (never captured) or a node name (public
+destinations forced through that node; `block` still blocks):
 
 ```yaml
-cgroups:
-  bypass:
-    - system.slice/frps.service
-  hy2:
-    - qbittorrent
-    - machine.slice/docker-abc123.scope
+wan:
+  cgroups:                                  # per process (cgroup v2 path)
+    bypass:
+      - system.slice/frps.service
+    hy2:
+      - qbittorrent
+      - machine.slice/docker-abc123.scope
+  user:                                     # per user (uid or name)
+    bypass: [0, chrony]     # never captured, always direct
+    hy2:    [1000, alice]   # public destinations forced through node hy2
 ```
 
-A cgroup may appear under one mode only. A bare
+A cgroup or uid may appear under one mode only. A bare
 name such as `qbittorrent` is shorthand for `system.slice/qbittorrent.service`;
 any other path (`user-1000.slice/session-c1.scope`, ...) is written in full.
 The eBPF side asks `bpf_skb_ancestor_cgroup_id()` for the socket's cgroup
-ancestry, so a rule covers the whole subtree and the deepest match wins. Only
-host-originated traffic is affected, and the lookup is skipped entirely when
-no rule is configured. Needs cgroup v2 and a kernel with `CONFIG_CGROUPS`. Put
-a program in a cgroup with a systemd unit or
-`systemd-run --scope -p Slice=... <cmd>`.
-
-## Per-user policy (uid)
-
-`user:` does the same by the **owner uid of the socket** — handy for "everything
-user X runs goes through node Y" without touching cgroups. Entries are numeric
-uids or user names (resolved once at startup):
-
-```yaml
-user:
-  bypass: [0, chrony]     # never captured, always direct
-  hy2:    [1000, alice]   # public destinations forced through node hy2
-```
-
-The eBPF side calls `bpf_get_socket_uid()`, so the same limits as cgroup rules
-apply: only host-originated traffic is affected (forwarded LAN packets have no
-local socket), local/private destinations keep their normal verdict, and
-`block` still blocks. A uid may appear under one mode only. When both a cgroup
-rule and a uid rule match, **the cgroup rule wins**. There is no gid matching:
-the kernel offers no socket-gid helper at this hook. The uid map is written once
+ancestry, so a cgroup rule covers the whole subtree and the deepest match
+wins. `user:` entries are numeric uids or user names (resolved once at
+startup). Only host-originated traffic is affected (forwarded LAN packets have
+no local socket), local/private destinations keep their normal verdict, and
+`block` still blocks. When both a cgroup rule and a uid rule match, **the
+cgroup rule wins**. There is no gid matching: the kernel offers no socket-gid
+helper at this hook. The uid map is written once
 at startup (a config reload does not change it); each rule is logged at `info`
-as `uid rule written to kernel`.
+as `uid rule written to kernel`. Both lookups are skipped entirely when no
+rule is configured. cgroup rules need cgroup v2 and a kernel with
+`CONFIG_CGROUPS`; put a program in a cgroup with a systemd unit or
+`systemd-run --scope -p Slice=... <cmd>`.
 
 ## Nodes
 
-`nodes:` is a list; `type` selects the protocol, `name` is unique and is what
-`general.default`, `rules` and `cgroups` refer to. The same type may appear
+`node:` is a list; `type` selects the protocol, `name` is unique and is what
+`route` verdicts and `wan.cgroup` refer to. The same type may appear
 any number of times, and protocols you do not use are simply not written.
 
 - `socks` (alias `socks5`) — `server`, optional `username`/`password`.
@@ -294,7 +287,10 @@ otherwise. The same cleanup runs if a relay loop dies.
 
 ## Rulesets
 
-Rules are `"kind,value,verdict"` lines under `rules:`, first match wins.
+Rules are `"kind,value,verdict"` lines under `route:`, first match wins, plus
+the two-field catch-all `final,<verdict>` (at most one; it applies when nothing
+above matched, and defaults to `direct` when omitted — it replaces the old
+`general.default`).
 
 - `source`: plain list **or** sing-box JSON. Parsed into ordinary
   domain/cidr rules — **no FST at startup** (fine for small sets).

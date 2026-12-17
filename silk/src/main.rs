@@ -16,6 +16,7 @@ mod dns;
 mod dnsup;
 mod fakeip;
 mod hysteria2;
+mod lan;
 mod listener;
 mod logsafe;
 mod maintenance;
@@ -23,7 +24,7 @@ mod names;
 mod ns;
 mod outbound;
 mod relay;
-mod rules;
+mod route;
 mod ruleset;
 mod sniffer;
 mod socks5;
@@ -34,7 +35,7 @@ mod wan_watch;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use rules::{SharedRules, StaticMaps};
+use route::{SharedRules, StaticMaps};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -202,9 +203,9 @@ async fn main() -> Result<()> {
             // The kernel only needs to know the range goes to userspace; the
             // relay picks the node from the domain. Use the default node
             // when there is one, else the first.
-            let v = match rules::Verdict::parse(&config.general.default, &node_names)? {
-                v @ rules::Verdict::Node(_) => v,
-                _ => rules::Verdict::Node(0),
+            let v = match config.final_verdict(&node_names)? {
+                v @ route::Verdict::Node(_) => v,
+                _ => route::Verdict::Node(0),
             };
             m.add_cidr(pool.cidr(), v)?;
             tracing::info!(range = pool.cidr(), "fake-ip range routed to userspace");
@@ -216,7 +217,7 @@ async fn main() -> Result<()> {
         let n = m.add_local_direct()?;
         tracing::info!(local_addrs = n, "local addresses routed direct");
     }
-    let rules_engine = rules::Rules::new(&config.general.default, &rules_list, &node_names)?;
+    let rules_engine = route::Rules::new(config.final_verdict(&node_names)?, &rules_list, &node_names)?;
     tracing::info!(
         domain_rules = rules_engine.domain_rule_count,
         "domain matcher ready (source Vec + binary FST)"
@@ -242,7 +243,7 @@ async fn main() -> Result<()> {
     if nodes.is_empty() {
         tracing::info!("no nodes configured; everything is handled in the kernel");
     }
-    let default_verdict = rules::Verdict::parse(&config.general.default, &node_names)?;
+    let default_verdict = config.final_verdict(&node_names)?;
     // Transports only: the resolver addresses are not logged.
     tracing::info!(
         domestic = ?dns_spec.upstream.kind,
@@ -256,6 +257,10 @@ async fn main() -> Result<()> {
     let uid_rules = config.uid_rules()?;
     if !uid_rules.is_empty() {
         uid::start(&uid_rules, &node_names, &maps).await?;
+    }
+    let lan_rules = config.lan_rules()?;
+    if !lan_rules.is_empty() {
+        lan::start(&lan_rules, &node_names, &maps).await?;
     }
 
     let names = Arc::new(names::NameCache::new());
@@ -357,7 +362,7 @@ async fn main() -> Result<()> {
     // 阻塞 admission。
     dp.set_ready(true).context("open datapath admission")?;
     // 门控真正打开之后才宣告数据面可用，日志不再早于生效点。
-    tracing::info!(?lan, ?wan, default = %config.general.default, nodes = ?node_names, "datapath up; relaying");
+    tracing::info!(?lan, ?wan, final = ?default_verdict, nodes = ?node_names, "datapath up; relaying");
 
     // 7. Run until a signal (or a relay crash), then tear everything down:
     // netlink-attached TC filters, the veth bridge and the proxy namespace
@@ -434,7 +439,7 @@ mod tests {
 
     fn node(server: &str) -> config::NodeConfig {
         let yaml = format!(
-            "general: {{default: direct}}\ndns: {{upstream: '127.0.0.1:53'}}\nnodes:\n  - {{type: socks, server: '{server}', name: n}}\n"
+            "general: {{}}\ndns: {{upstream: '127.0.0.1:53'}}\nnode:\n  - {{type: socks, server: '{server}', name: n}}\n"
         );
         config::parse(&yaml).unwrap().nodes.remove(0)
     }

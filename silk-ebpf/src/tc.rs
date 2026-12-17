@@ -28,8 +28,8 @@
 use crate::action::{TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC, Verdict};
 use crate::fragment;
 use crate::maps::{
-    cgroup_mode, datapath_ready, is_control_plane_socket, route_generation, uid_mode, FLOW_DECISION,
-    FLOW_TRACK, PARAM,
+    cgroup_mode, datapath_ready, is_control_plane_socket, lan_mode, route_generation, uid_mode,
+    FLOW_DECISION, FLOW_TRACK, PARAM,
 };
 use crate::observability;
 use crate::packet::{dst_is_special, is_vlan_tagged, l3_link_type, parse, Pkt, ETH_HLEN};
@@ -41,9 +41,9 @@ use aya_ebpf_bindings::helpers::{
     bpf_redirect, bpf_redirect_peer, bpf_skb_change_head, bpf_skb_store_bytes,
 };
 use silk_ebpf_common::{
-    verdict_is_proxy, CGROUP_MODE_BYPASS, DNS_PORT, FlowKey, IPPROTO_TCP, TrackEntry,
-    CLASSIFIED_MARK, FLOW_TRACK_REFRESH_NS, LINK_L2, LINK_L3, TCP_STATE_CLOSING, TCP_STATE_OPEN,
-    VERDICT_BLOCK, VERDICT_DIRECT, VERDICT_NODE_BASE,
+    verdict_is_proxy, CGROUP_MODE_BYPASS, DNS_PORT, FlowKey, IPPROTO_TCP, LAN_MODE_BYPASS,
+    TrackEntry, CLASSIFIED_MARK, FLOW_TRACK_REFRESH_NS, LINK_L2, LINK_L3, TCP_STATE_CLOSING,
+    TCP_STATE_OPEN, VERDICT_BLOCK, VERDICT_DIRECT, VERDICT_NODE_BASE,
 };
 
 const PACKET_HOST: u32 = 0;
@@ -113,6 +113,26 @@ fn do_capture(ctx: &TcContext, from_wan: u8, link: u8) -> Verdict {
     // 覆盖私有直连。见 packet::dst_is_special。
     if dst_is_special(&pkt) {
         return Ok(TC_ACT_OK);
+    }
+
+    // `lan:` 设备分流（仅 LAN ingress，转发流量没有本机 socket，
+    // cgroup/uid 路径管不到它）：按源 MAC / 源 IP 查设备表。
+    //   * bypass  — 该设备的所有流量原栈放行，永不捕获；
+    //   * node    — 公网目的地强制走该节点（decide_forced：block 与 DNS
+    //               劫持保持不变，local/private 目的地维持原判）。
+    // MAC 规则优先于 IP 规则（换 DHCP 地址策略不变）。排在 dst_is_special
+    // 之后：广播/组播等基础设施流量不受设备规则影响；排在分片继承与
+    // TCP 钉判之前：首片/SYN 用 forced 判决落地后，后续包沿旧路径继续。
+    if from_wan == 0 && param.lan_rules != 0 {
+        let mode = lan_mode(&pkt);
+        if mode == LAN_MODE_BYPASS {
+            // 保留原 mark 低位（Android netd 用低 16 位当 netId），只置已分类位。
+            ctx.skb.set_mark(in_mark | CLASSIFIED_MARK);
+            return Ok(TC_ACT_OK);
+        }
+        if mode >= VERDICT_NODE_BASE {
+            forced_node = mode;
+        }
     }
 
     // [方案四] 非首片优先继承首片判决；没有记录（TTL 过期 / ID 首次出现）

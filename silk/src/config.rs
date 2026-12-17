@@ -1,8 +1,8 @@
 //! Configuration model (YAML, parsed with `serde_yaml_ng`).
 //!
-//! Outbounds are a named node list; `general.default`, rule verdicts and
-//! cgroup policies refer to nodes by name (or to the built-ins `direct` /
-//! `block`, which the kernel handles without ever entering userspace).
+//! Outbounds are a named node list; `route` verdicts and cgroup policies
+//! refer to nodes by name (or to the built-ins `direct` / `block`, which the
+//! kernel handles without ever entering userspace).
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer};
@@ -16,27 +16,49 @@ pub const VERDICT_NAME_BLOCK: &str = "block";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub general: General,
-    /// Outbound nodes. Names are unique and referenced by `general.default`,
-    /// `rules` and `cgroups`. The same `type` may appear several times.
-    #[serde(default)]
+    /// Outbound nodes. Names are unique and referenced by `route` verdicts
+    /// and cgroup policies. The same `type` may appear several times.
+    #[serde(default, rename = "node")]
     pub nodes: Vec<NodeConfig>,
     pub dns: Dns,
     /// Optional; protocol sniffing + dial-by-domain for proxied TCP flows.
     #[serde(default)]
     pub sniff: Sniff,
-    /// Optional per-process policy by cgroup v2 path (host traffic only),
-    /// grouped by mode: `bypass | <node name>: [path, ...]`.
+    /// Policies for host-originated (WAN) traffic, written as `wan:` in the
+    /// config with two optional sub-keys: `cgroups` (per-process, cgroup v2
+    /// path) and `user` (per socket-owner uid). A matching cgroup rule wins
+    /// over a user rule.
     #[serde(default)]
+    pub wan: Wan,
+    /// Optional per-device policy for forwarded LAN traffic, written as
+    /// `lan:` in the config (sibling of `wan:`) and grouped by mode:
+    /// `bypass | <node name>: [ip | cidr | mac, ...]`. Each entry matches the
+    /// *source* of a packet arriving on the LAN ingress hook: a bare IP (v4
+    /// or v6), an IP range in CIDR notation, or a MAC address. MAC rules win
+    /// over IP rules; matching is enforced in the kernel (eBPF TC), so a
+    /// bypassed device's traffic never reaches userspace.
+    #[serde(default, rename = "lan")]
+    pub lan: BTreeMap<String, Vec<String>>,
+    /// `"kind,value,verdict"` lines plus the two-field `final,<verdict>`
+    /// catch-all, first match wins (`final` is evaluated last by design).
+    #[serde(default, rename = "route")]
+    pub rules: Vec<Rule>,
+}
+
+/// `wan:` — host-originated (WAN) traffic policies. Both sub-keys are
+/// optional and follow the same grouping: `bypass | <node name>: [targets]`.
+/// A matching `cgroups` rule wins over a `user` rule.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wan {
+    /// Per-process policy by cgroup v2 path (whole subtree, deepest match
+    /// wins): `bypass | <node name>: [path, ...]`.
+    #[serde(default, rename = "cgroup")]
     pub cgroups: BTreeMap<String, Vec<String>>,
-    /// Optional per-user policy by socket owner uid (host traffic only),
-    /// written as `user:` in the config and grouped by mode:
-    /// `bypass | <node name>: [uid | user name, ...]`.
-    /// A matching `cgroups` rule wins over a user rule.
+    /// Per-user policy by socket owner uid: `bypass | <node name>:
+    /// [uid | user name, ...]`.
     #[serde(default, rename = "user")]
     pub uids: BTreeMap<String, Vec<UidSpec>>,
-    /// `"kind,value,verdict"` lines, first match wins.
-    #[serde(default)]
-    pub rules: Vec<Rule>,
 }
 
 /// One per-cgroup policy. `path` is absolute (under /sys/fs/cgroup) or
@@ -63,6 +85,126 @@ pub struct UidRule {
     pub uid: u32,
     /// "bypass" (alias "direct") or a node name.
     pub mode: String,
+}
+
+/// What a `lan:` entry matches on. Built by [`Config::lan_rules`] from the
+/// textual form (bare IP, CIDR range or MAC address).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanTarget {
+    /// Exact MAC address (matches L2 frames; wins over IP rules).
+    Mac([u8; 6]),
+    /// Exact IP: installed as a /32 (/128) prefix.
+    Host(std::net::IpAddr),
+    /// IP range in CIDR notation (the source address's longest prefix wins).
+    Net(std::net::IpAddr, u8),
+}
+
+/// One per-LAN-device policy.
+#[derive(Debug, Clone)]
+pub struct LanRule {
+    pub target: LanTarget,
+    /// "bypass" (alias "direct") or a node name.
+    pub mode: String,
+}
+
+/// Parse `aa:bb:cc:dd:ee:ff` / `aa-bb-cc-dd-ee-ff` into 6 bytes.
+pub fn parse_mac(s: &str) -> Result<[u8; 6]> {
+    let sep = if s.contains(':') {
+        ':'
+    } else if s.contains('-') {
+        '-'
+    } else {
+        bail!("lan[{:?}]: not a MAC address (expected aa:bb:cc:dd:ee:ff)", s);
+    };
+    let parts: Vec<&str> = s.split(sep).collect();
+    if parts.len() != 6 {
+        bail!("lan[{:?}]: MAC needs 6 octets, got {}", s, parts.len());
+    }
+    let mut mac = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        if p.len() != 1 && p.len() != 2 {
+            bail!("lan[{:?}]: bad MAC octet {p:?}", s);
+        }
+        mac[i] = u8::from_str_radix(p, 16).map_err(|_| anyhow::anyhow!("lan[{s:?}]: bad MAC octet {p:?}"))?;
+    }
+    Ok(mac)
+}
+
+/// Classify a `lan:` entry: MAC address, bare IP or CIDR range.
+pub fn parse_lan_target(s: &str) -> Result<LanTarget> {
+    let s = s.trim();
+    if s.contains(':') && !s.contains('/') && s.parse::<std::net::Ipv6Addr>().is_err() {
+        return Ok(LanTarget::Mac(parse_mac(s)?));
+    }
+    if !s.contains(':') && !s.contains('/') && s.matches('-').count() == 5 {
+        return Ok(LanTarget::Mac(parse_mac(s)?));
+    }
+    if let Some((addr, plen)) = s.split_once('/') {
+        let ip: std::net::IpAddr = addr
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("lan[{s:?}]: bad CIDR address"))?;
+        let plen: u8 = plen
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("lan[{s:?}]: bad prefix length"))?;
+        let max = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if plen > max {
+            bail!("lan[{s:?}]: prefix length {plen} exceeds /{max}");
+        }
+        return Ok(LanTarget::Net(ip, plen));
+    }
+    let ip: std::net::IpAddr = s
+        .parse()
+        .map_err(|_| anyhow::anyhow!("lan[{s:?}]: expected an IP, CIDR range or MAC address"))?;
+    Ok(LanTarget::Host(ip))
+}
+
+/// MAC as `aa:bb:cc:dd:ee:ff` for logs and the API panel.
+pub fn format_mac(m: [u8; 6]) -> String {
+    m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+}
+
+/// Canonical `ip/plen` key for conflict detection: the address is masked to
+/// its prefix (a bare IP is a full-length prefix), so `192.168.1.5/24` and
+/// `192.168.1.0/24` collide — inside the kernel's LPM trie they are the same
+/// prefix and whichever is written last would silently win.
+fn canonical_cidr(ip: std::net::IpAddr, plen: Option<u8>) -> String {
+    let (max, octets, is_v4): (u8, [u8; 16], bool) = match ip {
+        std::net::IpAddr::V4(a) => {
+            let mut o = [0u8; 16];
+            o[12..16].copy_from_slice(&u32::from(a).to_be_bytes());
+            (32, o, true)
+        }
+        std::net::IpAddr::V6(a) => (128, a.octets(), false),
+    };
+    let plen = plen.unwrap_or(max);
+    let mut addr = octets;
+    // Mask host bits to the prefix length.
+    for bit in plen as usize..addr.len() * 8 {
+        let (byte, shift) = (bit / 8, 7 - (bit % 8));
+        addr[byte] &= !(1 << shift);
+    }
+    let ip_str = if is_v4 {
+        std::net::Ipv4Addr::new(addr[12], addr[13], addr[14], addr[15]).to_string()
+    } else {
+        std::net::Ipv6Addr::from(addr).to_string()
+    };
+    format!("{ip_str}/{plen}")
+}
+
+impl LanRule {
+    /// Human-readable target for logs (MACs as `aa:bb:..`, hosts as CIDR).
+    pub fn target_display(&self) -> String {
+        match &self.target {
+            LanTarget::Mac(m) => format_mac(*m),
+            LanTarget::Host(ip) => format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }),
+            LanTarget::Net(ip, plen) => format!("{ip}/{plen}"),
+        }
+    }
 }
 
 fn lookup_user(name: &str) -> Result<u32> {
@@ -107,10 +249,25 @@ impl Config {
     /// Per-uid rules with user names resolved to numeric uids.
     pub fn uid_rules(&self) -> Result<Vec<UidRule>> {
         let mut out = Vec::new();
-        for (mode, specs) in &self.uids {
+        for (mode, specs) in &self.wan.uids {
             for s in specs {
-                let uid = s.resolve().with_context(|| format!("user[{}]", mode.trim()))?;
+                let uid = s.resolve().with_context(|| format!("wan.user[{}]", mode.trim()))?;
                 out.push(UidRule { uid, mode: mode.trim().to_string() });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Per-LAN-device rules with each entry parsed into a MAC / host / net
+    /// target. Bare IPs become /32 (/128) prefixes, so the kernel's
+    /// longest-prefix match handles exact hosts and ranges with one surface.
+    pub fn lan_rules(&self) -> Result<Vec<LanRule>> {
+        let mut out = Vec::new();
+        for (mode, entries) in &self.lan {
+            for e in entries {
+                let target = parse_lan_target(e)
+                    .with_context(|| format!("lan[{}]", mode.trim()))?;
+                out.push(LanRule { target, mode: mode.trim().to_string() });
             }
         }
         Ok(out)
@@ -121,10 +278,23 @@ impl Config {
         self.nodes.iter().map(|n| n.name().trim().to_string()).collect()
     }
 
+    /// The catch-all verdict: the `final` route entry's verdict when present,
+    /// else `direct` (the historic default). Validation guarantees at most
+    /// one `final` entry.
+    pub fn final_verdict(&self, nodes: &[String]) -> Result<crate::route::Verdict> {
+        let v = self
+            .rules
+            .iter()
+            .find(|r| r.kind == "final")
+            .map(|r| r.verdict.as_str())
+            .unwrap_or(VERDICT_NAME_DIRECT);
+        crate::route::Verdict::parse(v, nodes)
+    }
+
     /// Cgroup rules with bare service names expanded
     /// (`qbittorrent` -> `system.slice/qbittorrent.service`).
     pub fn cgroup_rules(&self) -> Vec<CgroupRule> {
-        self.cgroups
+        self.wan.cgroups
             .iter()
             .flat_map(|(mode, paths)| {
                 paths.iter().map(move |p| CgroupRule {
@@ -193,9 +363,6 @@ pub struct General {
     /// `silkns` policy routing rule, so both sides always agree.
     #[serde(default)]
     pub mark: Option<u32>,
-    /// Verdict when no rule matches: "direct" | "block" | a node name.
-    #[serde(default = "default_verdict")]
-    pub default: String,
     /// Log level: off | error | warn | info | debug | trace (default info).
     /// The `RUST_LOG` environment variable, when set, overrides it.
     #[serde(default)]
@@ -249,10 +416,6 @@ impl LogLevel {
             LogLevel::Trace => "trace",
         }
     }
-}
-
-fn default_verdict() -> String {
-    VERDICT_NAME_DIRECT.into()
 }
 
 /// One outbound node. `type` picks the protocol.
@@ -501,9 +664,10 @@ fn default_fakeip_ttl() -> u32 {
 /// the DNS engine.
 #[derive(Debug, Clone)]
 pub struct Rule {
-    /// "cidr" | "domain" | "port" | "source" | "binary"
+    /// "cidr" | "domain" | "port" | "source" | "binary" | "final"
     pub kind: String,
     /// CIDR, domain suffix, port, or a ruleset file path for source/binary.
+    /// Empty for `final` (the catch-all has no matcher).
     pub value: String,
     /// "direct" | "block" | a node name
     pub verdict: String,
@@ -514,18 +678,28 @@ impl Rule {
         let line = line.trim();
         let (kind, rest) = line
             .split_once(',')
-            .with_context(|| format!("rule {line:?}: expected \"kind,value,verdict\""))?;
+            .with_context(|| format!("route {line:?}: expected \"kind,value,verdict\""))?;
+        let kind = kind.trim().to_ascii_lowercase();
+        // `final,<verdict>` is the two-field catch-all: no matcher, just the
+        // verdict for everything the rules above did not match.
+        if kind == "final" {
+            let verdict = rest.trim();
+            if verdict.is_empty() {
+                bail!("route {line:?}: empty verdict");
+            }
+            return Ok(Rule { kind, value: String::new(), verdict: verdict.to_string() });
+        }
         // The verdict is the last field; the value may itself contain commas.
         let (value, verdict) = rest
             .rsplit_once(',')
-            .with_context(|| format!("rule {line:?}: expected \"kind,value,verdict\""))?;
+            .with_context(|| format!("route {line:?}: expected \"kind,value,verdict\""))?;
         let rule = Rule {
-            kind: kind.trim().to_ascii_lowercase(),
+            kind,
             value: value.trim().to_string(),
             verdict: verdict.trim().to_string(),
         };
         if rule.value.is_empty() || rule.verdict.is_empty() {
-            bail!("rule {line:?}: empty value or verdict");
+            bail!("route {line:?}: empty value or verdict");
         }
         Ok(rule)
     }
@@ -548,7 +722,7 @@ pub fn parse(text: &str) -> Result<Config> {
 /// What one rule source contributed to the kernel's CIDR (LPM) maps.
 #[derive(Debug, Clone)]
 pub struct RulesetReport {
-    /// Ruleset file name (no directory), or `config.rules` for inline rules.
+    /// Ruleset file name (no directory), or `config.route` for inline rules.
     pub name: String,
     /// `binary` (ARST), `source` (plain list / sing-box JSON) or `inline`.
     pub format: &'static str,
@@ -583,7 +757,7 @@ impl RulesetReport {
 ///   domain rules (Vec match at runtime — **no FST built at startup**).
 ///   A file carrying the ARST magic is rewritten to `binary` (FST).
 /// - `binary`: the ARST file is kept for the domain FSTs (loaded by
-///   `rules.rs`) **and** its CIDR sections become ordinary `cidr` rules, so
+///   `route.rs`) **and** its CIDR sections become ordinary `cidr` rules, so
 ///   the IP part of the ruleset reaches the kernel maps like any other.
 ///
 /// Returns the expanded rules and how many IPv4 / IPv6 CIDR entries each
@@ -596,9 +770,9 @@ pub fn expand_rules_report(config: &Config) -> Result<(Vec<Rule>, Vec<RulesetRep
         if !matches!(rule.kind.as_str(), "source" | "list" | "binary") {
             if rule.kind == "cidr" {
                 let e = inline.entry(rule.verdict.clone()).or_default();
-                if crate::rules::parse_v4_cidr(&rule.value).is_ok() {
+                if crate::route::parse_v4_cidr(&rule.value).is_ok() {
                     e.0 += 1;
-                } else if crate::rules::parse_v6_cidr(&rule.value).is_ok() {
+                } else if crate::route::parse_v6_cidr(&rule.value).is_ok() {
                     e.1 += 1;
                 }
             }
@@ -620,7 +794,7 @@ pub fn expand_rules_report(config: &Config) -> Result<(Vec<Rule>, Vec<RulesetRep
                 value: rule.value.clone(),
                 verdict: rule.verdict.clone(),
             });
-            // The domain FSTs are loaded by `rules.rs`; the CIDR sections have
+            // The domain FSTs are loaded by `route.rs`; the CIDR sections have
             // to become ordinary `cidr` rules so they reach the kernel maps.
             let (v4, v6) = crate::ruleset::read_ars_cidrs(&raw)
                 .with_context(|| format!("parse binary ruleset {}", rule.value))?;
@@ -660,7 +834,7 @@ pub fn expand_rules_report(config: &Config) -> Result<(Vec<Rule>, Vec<RulesetRep
     for (verdict, (ipv4, ipv6)) in inline {
         if ipv4 + ipv6 > 0 {
             reports.push(RulesetReport {
-                name: "config.rules".into(),
+                name: "config.route".into(),
                 format: "inline",
                 verdict,
                 ipv4,
@@ -687,14 +861,14 @@ pub fn validate(config: &Config) -> Result<()> {
             bail!("dns.fakeip needs at least one node");
         }
         let range = config.dns.fakeip.range.trim();
-        let (_, plen) = crate::rules::parse_v4_cidr(range)
+        let (_, plen) = crate::route::parse_v4_cidr(range)
             .with_context(|| format!("dns.fakeip.range {range:?} must be an IPv4 CIDR"))?;
         if !(8..=30).contains(&plen) {
             bail!("dns.fakeip.range {range}: prefix length must be 8..=30");
         }
         let range6 = config.dns.fakeip.range6.trim();
         if !range6.is_empty() {
-            let (_, plen6) = crate::rules::parse_v6_cidr(range6)
+            let (_, plen6) = crate::route::parse_v6_cidr(range6)
                 .with_context(|| format!("dns.fakeip.range6 {range6:?} must be an IPv6 CIDR"))?;
             let max6 = 128 - (32 - plen as u32);
             if plen6 < 8 || plen6 as u32 > max6 {
@@ -772,40 +946,67 @@ pub fn validate(config: &Config) -> Result<()> {
             bail!("{what}: unknown verdict/node {v:?} (expected direct, block or a node name)")
         }
     };
-    check("general.default", &config.general.default)?;
+    // `final` is the catch-all: at most one, and its verdict must be valid.
+    if config.rules.iter().filter(|r| r.kind == "final").count() > 1 {
+        bail!("route: at most one final entry (it is the catch-all)");
+    }
     for r in &config.rules {
-        check(&format!("rule {},{}", r.kind, r.value), &r.verdict)?;
+        check(&format!("route {},{}", r.kind, r.value), &r.verdict)?;
     }
     let mut cg_paths: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
-    for (mode, paths) in &config.cgroups {
+    for (mode, paths) in &config.wan.cgroups {
         let m = mode.trim();
         if !(m.eq_ignore_ascii_case("bypass") || seen.contains(m)) {
-            bail!("cgroups[{m}]: unknown mode/node (expected bypass or a node name)");
+            bail!("wan.cgroup[{m}]: unknown mode/node (expected bypass or a node name)");
         }
         for p in paths {
             if p.trim().is_empty() {
-                bail!("cgroups[{m}]: empty cgroup path");
+                bail!("wan.cgroup[{m}]: empty cgroup path");
             }
             // The same cgroup under two modes would be ambiguous.
             if let Some(prev) = cg_paths.insert(expand_cgroup_path(p), m) {
-                bail!("cgroups: {p:?} is listed under both {prev:?} and {m:?}");
+                bail!("wan.cgroup: {p:?} is listed under both {prev:?} and {m:?}");
             }
         }
     }
 
     let mut uid_modes: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
-    for (mode, specs) in &config.uids {
+    for (mode, specs) in &config.wan.uids {
         let m = mode.trim();
         if !(m.eq_ignore_ascii_case("bypass") || seen.contains(m)) {
-            bail!("user[{m}]: unknown mode/node (expected bypass or a node name)");
+            bail!("wan.user[{m}]: unknown mode/node (expected bypass or a node name)");
         }
         for s in specs {
-            let uid = s.resolve().with_context(|| format!("user[{m}]"))?;
+            let uid = s.resolve().with_context(|| format!("wan.user[{m}]"))?;
             // The same uid under two modes would be ambiguous.
             if let Some(prev) = uid_modes.insert(uid, m)
                 && prev != m
             {
-                bail!("user: {uid} is listed under both {prev:?} and {m:?}");
+                bail!("wan.user: {uid} is listed under both {prev:?} and {m:?}");
+            }
+        }
+    }
+
+    // `lan:` entries must parse and no target may carry two policies.
+    // Conflicts are checked on the *canonical* form (MAC bytes / CIDR with
+    // the host bits masked), so `AA:BB:..` and `aa:bb:..` collide as intended.
+    let mut lan_seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for (mode, entries) in &config.lan {
+        let m = mode.trim();
+        if !(m.eq_ignore_ascii_case("bypass") || seen.contains(m)) {
+            bail!("lan[{m}]: unknown mode/node (expected bypass or a node name)");
+        }
+        for e in entries {
+            let target = parse_lan_target(e).with_context(|| format!("lan[{m}]"))?;
+            let key = match &target {
+                LanTarget::Mac(mac) => format!("mac={}", format_mac(*mac)),
+                LanTarget::Host(ip) => canonical_cidr(*ip, None),
+                LanTarget::Net(ip, plen) => canonical_cidr(*ip, Some(*plen)),
+            };
+            if let Some(prev) = lan_seen.insert(key, m)
+                && prev != m
+            {
+                bail!("lan: {e:?} is listed under both {prev:?} and {m:?}");
             }
         }
     }
@@ -830,6 +1031,54 @@ pub fn validate(config: &Config) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// `lan:` entries parse into MAC / host / net targets, modes are
+    /// validated, and the same target cannot carry two policies.
+    #[test]
+    fn lan_rules_parse_and_conflict() {
+        let base = "general: {}\ndns: {upstream: '1.1.1.1:53'}\nnode: [{type: socks, server: '1.2.3.4:1080', name: n}]\n";
+        // All three forms parse; bare IPs become full-length prefixes.
+        let c = parse(&format!(
+            "{base}lan:\n  bypass: [192.168.1.10, 10.0.5.0/24, 'aa:bb:cc:dd:ee:ff']\n  n: ['11-22-33-44-55-66', 2001:db8::1, 'fd00::/8']\n"
+        ))
+        .unwrap();
+        let rules = c.lan_rules().unwrap();
+        assert!(rules.iter().any(|r| r.target == LanTarget::Host("192.168.1.10".parse().unwrap()) && r.mode == "bypass"));
+        assert!(rules.iter().any(|r| r.target == LanTarget::Net("10.0.5.0".parse().unwrap(), 24) && r.mode == "bypass"));
+        assert!(rules.iter().any(|r| r.target == LanTarget::Mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]) && r.mode == "bypass"));
+        assert!(rules.iter().any(|r| r.target == LanTarget::Mac([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]) && r.mode == "n"));
+        assert!(rules.iter().any(|r| r.target == LanTarget::Host("2001:db8::1".parse().unwrap()) && r.mode == "n"));
+        assert!(rules.iter().any(|r| r.target == LanTarget::Net("fd00::".parse().unwrap(), 8) && r.mode == "n"));
+        // Display forms are stable.
+        let disp = rules.iter().find(|r| r.mode == "n").unwrap().target_display();
+        assert_eq!(disp, "11:22:33:44:55:66");
+
+        // Same device under two modes is rejected (case-insensitive for MACs).
+        let err = parse(&format!(
+            "{base}lan:\n  bypass: [192.168.1.10]\n  n: [192.168.1.10]\n"
+        ))
+        .err();
+        assert!(err.is_some(), "conflicting lan modes must be rejected");
+        let err = parse(&format!(
+            "{base}lan:\n  bypass: ['AA:BB:CC:DD:EE:FF']\n  n: ['aa:bb:cc:dd:ee:ff']\n"
+        ))
+        .err();
+        assert!(err.is_some(), "MAC conflicts must be case-insensitive");
+        // Host bits are masked before comparing: 192.168.1.5/24 == 192.168.1.0/24.
+        let err = parse(&format!(
+            "{base}lan:\n  bypass: [192.168.1.5/24]\n  n: [192.168.1.0/24]\n"
+        ))
+        .err();
+        assert!(err.is_some(), "overlapping CIDRs must be rejected");
+
+        // Bad inputs are named, not silently ignored.
+        assert!(parse(&format!("{base}lan:\n  bypass: [10.0.0.0/33]\n")).is_err());
+        assert!(parse(&format!("{base}lan:\n  bypass: ['aa:bb:cc:dd:ee']\n")).is_err());
+        assert!(parse(&format!("{base}lan:\n  bypass: [10.0.0.1]\n  nope: [10.0.0.2]\n")).is_err());
+        // A single MAC with the IPv6-looking form still parses as MAC.
+        let c = parse(&format!("{base}lan:\n  n: ['aa:bb:cc:dd:ee:ff']\n")).unwrap();
+        assert!(matches!(c.lan_rules().unwrap()[0].target, LanTarget::Mac(_)));
+    }
+
     /// `binary,<ars>,<verdict>` must put the ruleset's CIDRs into the kernel
     /// rules too (it used to carry only the domain FSTs).
     #[test]
@@ -847,7 +1096,7 @@ mod tests {
         std::fs::write(&file, &data).unwrap();
 
         let mut cfg =
-            parse("general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
+            parse("general: {}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
         cfg.rules.push(Rule::parse(&format!("binary,{},direct", file.display())).unwrap());
         let (rules, reports) = expand_rules_report(&cfg).unwrap();
 
@@ -867,9 +1116,8 @@ mod tests {
 general:
   lan: auto
   wan: auto
-  default: hy2
   mark: 0x2027
-nodes:
+node:
   - type: socks
     server: 127.0.0.1:1080
     name: socks
@@ -894,17 +1142,19 @@ dns:
 sniff:
   enable: true
   dial_by_domain: true
-cgroups:
-  bypass:
-    - system.slice/frps.service
-  hy2:
-    - qbittorrent
-rules:
+wan:
+  cgroup:
+    bypass:
+      - system.slice/frps.service
+    hy2:
+      - qbittorrent
+route:
   - cidr,10.0.0.0/8,direct
   - domain,cn,direct
   - source,/etc/silk/geosite-google.json,hy2
   - binary,/etc/silk/cn-domain,vless
   - port,25,block
+  - final,hy2
 "#;
 
     #[test]
@@ -912,22 +1162,58 @@ rules:
         let c = parse(SAMPLE).unwrap();
         assert_eq!(c.nodes.len(), 3);
         assert_eq!(c.general.mark, Some(0x2027));
-        assert_eq!(c.rules.len(), 5);
+        assert_eq!(c.rules.len(), 6);
         assert_eq!(c.rules[3].kind, "binary");
         assert_eq!(c.rules[3].verdict, "vless");
+        // `final,hy2` is the catch-all.
+        assert_eq!(c.rules[5].kind, "final");
+        assert_eq!(c.rules[5].value, "");
+        assert_eq!(c.rules[5].verdict, "hy2");
+        assert_eq!(
+            c.final_verdict(&c.node_names()).unwrap(),
+            crate::route::Verdict::Node(1)
+        );
         let cg = c.cgroup_rules();
         assert!(cg.iter().any(|r| r.path == "system.slice/qbittorrent.service" && r.mode == "hy2"));
         assert!(cg.iter().any(|r| r.path == "system.slice/frps.service" && r.mode == "bypass"));
     }
 
     #[test]
-    fn uids_grouped_by_mode() {
-        let base = "general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\nnodes:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
-        let c = parse(&format!("{base}user:\n  bypass: [0, '998']\n  hy2: [1000, root2]\n")).err();
-        // `root2` is not a user: the whole config is rejected, naming the section.
-        assert!(format!("{:#}", c.unwrap()).contains("user[hy2]"));
+    fn final_rules() {
+        let base = "general: {}\ndns: {upstream: '1.1.1.1:53'}\nnode:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
+        // No `final` entry: the catch-all defaults to direct.
+        let c = parse(base).unwrap();
+        assert_eq!(c.final_verdict(&c.node_names()).unwrap(), crate::route::Verdict::Direct);
+        // `final` picks a node / block / direct.
+        for (line, want) in [
+            ("final,hy2", crate::route::Verdict::Node(0)),
+            ("final,block", crate::route::Verdict::Block),
+            ("final,direct", crate::route::Verdict::Direct),
+        ] {
+            let c = parse(&format!("{base}route:\n  - {line}\n")).unwrap();
+            assert_eq!(c.final_verdict(&c.node_names()).unwrap(), want);
+        }
+        // At most one `final`; unknown verdicts are rejected; the short form
+        // must not be read as kind,value,verdict.
+        let two = format!("{base}route:\n  - final,hy2\n  - final,direct\n");
+        assert!(parse(&two).is_err());
+        let bad = format!("{base}route:\n  - final,nope\n");
+        assert!(parse(&bad).is_err());
+        let bare = format!("{base}route:\n  - final\n");
+        assert!(parse(&bare).is_err());
+        // `final` carries no matcher, so the kernel route maps ignore it.
+        let compiled = crate::compiled::CompiledRules::compile(&parse(&format!("{base}route:\n  - final,hy2\n")).unwrap(), &["hy2".to_string()]).unwrap();
+        assert_eq!(compiled.rule_count(), 0);
+    }
 
-        let c = parse(&format!("{base}user:\n  bypass: [999, '998']\n  hy2: [1000, root]\n")).unwrap();
+    #[test]
+    fn uids_grouped_by_mode() {
+        let base = "general: {}\ndns: {upstream: '1.1.1.1:53'}\nnode:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
+        let c = parse(&format!("{base}wan:\n  user:\n    bypass: [0, '998']\n    hy2: [1000, root2]\n")).err();
+        // `root2` is not a user: the whole config is rejected, naming the section.
+        assert!(format!("{:#}", c.unwrap()).contains("wan.user[hy2]"));
+
+        let c = parse(&format!("{base}wan:\n  user:\n    bypass: [999, '998']\n    hy2: [1000, root]\n")).unwrap();
         let r = c.uid_rules().unwrap();
         assert!(r.iter().any(|x| x.uid == 998 && x.mode == "bypass"));
         assert!(r.iter().any(|x| x.uid == 1000 && x.mode == "hy2"));
@@ -936,25 +1222,27 @@ rules:
 
     #[test]
     fn uids_conflicts_and_bad_modes() {
-        let base = "general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\nnodes:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
+        let base = "general: {}\ndns: {upstream: '1.1.1.1:53'}\nnode:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
+        let u = |body: &str| format!("{base}wan:\n  user:\n    {body}");
         // Same uid under two modes (once by number, once by name).
-        assert!(parse(&format!("{base}user:\n  bypass: [0]\n  hy2: [root]\n")).is_err());
+        assert!(parse(&u("bypass: [0]\n    hy2: [root]")).is_err());
         // Unknown mode / node.
-        assert!(parse(&format!("{base}user:\n  nope: [1000]\n")).is_err());
+        assert!(parse(&u("nope: [1000]")).is_err());
         // Not a list.
-        assert!(parse(&format!("{base}user:\n  hy2: 1000\n")).is_err());
+        assert!(parse(&u("hy2: 1000")).is_err());
         // (uid_t)-1 is not a uid.
-        assert!(parse(&format!("{base}user:\n  hy2: [4294967295]\n")).is_err());
+        assert!(parse(&u("hy2: [4294967295]")).is_err());
         // Same uid twice under one mode is harmless.
-        assert!(parse(&format!("{base}user:\n  hy2: [1000, '1000']\n")).is_ok());
-        // No uids section at all.
+        assert!(parse(&u("hy2: [1000, '1000']")).is_ok());
+        // No wan section at all.
         assert!(parse(base).unwrap().uid_rules().unwrap().is_empty());
     }
 
     #[test]
     fn cgroups_grouped_by_mode() {
-        let base = "general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\nnodes:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
-        let ok = format!("{base}cgroups:\n  bypass:\n    - system.slice/frps.service\n    - user-1000.slice/session-c1.scope\n  hy2:\n    - qbittorrent\n    - machine.slice/docker-abc123.scope\n");
+        let base = "general: {}\ndns: {upstream: '1.1.1.1:53'}\nnode:\n  - {type: socks, server: '127.0.0.1:1', name: hy2}\n";
+        let w = |body: &str| format!("{base}wan:\n  cgroup:\n    {body}");
+        let ok = w("bypass:\n      - system.slice/frps.service\n      - user-1000.slice/session-c1.scope\n    hy2:\n      - qbittorrent\n      - machine.slice/docker-abc123.scope\n");
         let c = parse(&ok).unwrap();
         let cg = c.cgroup_rules();
         assert_eq!(cg.len(), 4);
@@ -962,14 +1250,14 @@ rules:
         assert!(cg.iter().any(|r| r.path == "system.slice/qbittorrent.service" && r.mode == "hy2"));
         assert!(cg.iter().any(|r| r.path == "machine.slice/docker-abc123.scope" && r.mode == "hy2"));
         // unknown mode, duplicate path across modes, old path->mode form
-        assert!(parse(&format!("{base}cgroups:\n  nope:\n    - a\n")).is_err());
-        assert!(parse(&format!("{base}cgroups:\n  bypass: [qbittorrent]\n  hy2: [system.slice/qbittorrent.service]\n")).is_err());
-        assert!(parse(&format!("{base}cgroups:\n  qbittorrent: hy2\n")).is_err());
+        assert!(parse(&w("nope:\n      - a")).is_err());
+        assert!(parse(&w("bypass: [qbittorrent]\n    hy2: [system.slice/qbittorrent.service]")).is_err());
+        assert!(parse(&w("qbittorrent: hy2")).is_err());
     }
 
     #[test]
     fn log_level() {
-        let t = |l: &str| parse(&format!("general: {{default: direct{l}}}\ndns: {{upstream: '1.1.1.1:53'}}\n"));
+        let t = |l: &str| parse(&format!("general: {{mark: 1{l}}}\ndns: {{upstream: '1.1.1.1:53'}}\n"));
         assert_eq!(t("").unwrap().general.log, LogLevel::Info);
         for (s, v) in [("off", LogLevel::Off), ("error", LogLevel::Error), ("warn", LogLevel::Warn),
                        ("info", LogLevel::Info), ("debug", LogLevel::Debug), ("trace", LogLevel::Trace)] {
@@ -985,7 +1273,10 @@ rules:
             c.node_names(),
             ["socks", "hy2", "vless", "vless-xhttp", "vless-reality"]
         );
-        assert_eq!(c.general.default, "hy2");
+        assert_eq!(
+            c.final_verdict(&c.node_names()).unwrap(),
+            crate::route::Verdict::Node(1)
+        );
         // fake-IP and the store ship commented out.
         assert!(!c.dns.fakeip.enable);
         assert!(c.dns.store.is_none());
@@ -1005,13 +1296,13 @@ rules:
         assert_eq!(c.dns.fakeip.exclude, ["ntp.org"]);
 
         // defaults
-        let d = parse("general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
+        let d = parse("general: {}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
         assert!(!d.dns.fakeip.enable);
         assert_eq!(d.dns.fakeip.range, "198.18.0.0/15");
         assert_eq!(d.dns.fakeip.ttl, 1);
 
         // enabled without any node is rejected, as is a bad range
-        let no_nodes = "general: {default: direct}\ndns: {upstream: '1.1.1.1:53', fakeip: {enable: true}}\n";
+        let no_nodes = "general: {}\ndns: {upstream: '1.1.1.1:53', fakeip: {enable: true}}\n";
         assert!(parse(no_nodes).is_err());
         assert!(parse(&on.replace("198.18.0.0/16", "198.18.0.0/31")).is_err());
         assert!(parse(&on.replace("198.18.0.0/16", "fc00::/7")).is_err());
@@ -1027,7 +1318,7 @@ rules:
 
     #[test]
     fn verdict_roundtrip() {
-        use crate::rules::Verdict;
+        use crate::route::Verdict;
         let names = vec!["a".to_string(), "b".to_string()];
         for (s, v) in [("direct", Verdict::Direct), ("block", Verdict::Block), ("a", Verdict::Node(0)), ("b", Verdict::Node(1))] {
             let parsed = Verdict::parse(s, &names).unwrap();
@@ -1052,7 +1343,7 @@ rules:
 
     #[test]
     fn direct_only_needs_no_nodes() {
-        let c = parse("general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
+        let c = parse("general: {}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
         assert!(c.nodes.is_empty());
     }
 

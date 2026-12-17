@@ -240,23 +240,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "mini-ebpf"
-version = "0.1.0"
-dependencies = [
- "aya-ebpf",
- "aya-ebpf-bindings",
- "aya-ebpf-cty",
- "mini-ebpf-common",
-]
-
-[[package]]
-name = "mini-ebpf-common"
-version = "0.1.0"
-dependencies = [
- "aya",
-]
-
-[[package]]
 name = "object"
 version = "0.36.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -370,6 +353,23 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "silk-ebpf"
+version = "0.1.0"
+dependencies = [
+ "aya-ebpf",
+ "aya-ebpf-bindings",
+ "aya-ebpf-cty",
+ "silk-ebpf-common",
+]
+
+[[package]]
+name = "silk-ebpf-common"
+version = "0.1.0"
+dependencies = [
+ "aya",
 ]
 
 [[package]]

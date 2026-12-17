@@ -11,7 +11,7 @@
 //! verdict (`VERDICT_NODE_BASE + i`) the cgroup's public traffic is forced to.
 
 use crate::config::CgroupRule;
-use crate::rules::StaticMaps;
+use crate::route::StaticMaps;
 use anyhow::{Context, Result};
 use silk_ebpf_common::CGROUP_MODE_BYPASS;
 use std::os::unix::fs::MetadataExt;
@@ -34,8 +34,8 @@ pub(crate) fn parse_mode(what: &str, mode: &str, nodes: &[String]) -> Result<u8>
     if mode.eq_ignore_ascii_case("bypass") || mode.eq_ignore_ascii_case("direct") {
         return Ok(CGROUP_MODE_BYPASS);
     }
-    match crate::rules::Verdict::parse(mode, nodes) {
-        Ok(crate::rules::Verdict::Node(i)) => Ok(crate::rules::Verdict::Node(i).to_u8()),
+    match crate::route::Verdict::parse(mode, nodes) {
+        Ok(crate::route::Verdict::Node(i)) => Ok(crate::route::Verdict::Node(i).to_u8()),
         _ => anyhow::bail!("{what}: unknown mode `{mode}` (expected bypass or a node name)"),
     }
 }

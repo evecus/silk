@@ -4,9 +4,9 @@
 
 use crate::config::Config;
 use crate::ns::{run_cmd, run_ip_netns, with_silkns, NETNS_NAME};
-use crate::rules::StaticMaps;
+use crate::route::StaticMaps;
 #[cfg(feature = "ebpf")]
-use crate::rules::ConfigKeys;
+use crate::route::ConfigKeys;
 use aya::maps::{HashMap, MapData, SockMap};
 use anyhow::{Context, Result};
 use silk_ebpf_common::{CONTROL_MARK, TPROXY_MARK};
@@ -497,17 +497,18 @@ pub fn load_and_attach(
         silk0_ifindex: silk0,
         lan_ifindex: lan.as_ref().map(|(_, i)| *i).unwrap_or(0),
         wan_ifindex: wan.as_ref().map(|(_, i)| *i).unwrap_or(0),
-        default_verdict: crate::rules::Verdict::parse(&config.general.default, &config.node_names())?.to_u8(),
+        default_verdict: config.final_verdict(&config.node_names())?.to_u8(),
         dns_hijack: 1,
         cgroup_rules: u8::from(!config.cgroup_rules().is_empty()),
-        uid_rules: u8::from(!config.uids.values().all(|v| v.is_empty())),
+        uid_rules: u8::from(!config.wan.uids.values().all(|v| v.is_empty())),
         // [方案一] 每流缓存开关；[方案二] 哈希模数，须与 listener::create
         // 实际发布的槽位数一致（同一个 clamp）。
         flow_cache: u8::from(config.general.flow_cache),
         udp_workers: config.general.udp_workers.clamp(1, UDP_LISTENER_MAX as u8),
         // [方案十二] 只影响 LAN ingress；WAN egress 不支持 peer redirect。
         use_redirect_peer: u8::from(lan.is_some() && redirect_peer_enabled(config)),
-        _pad: 0,
+        // `lan:` 设备分流规则数；0 时 TC 热路径整段跳过源地址查表。
+        lan_rules: u8::from(!config.lan.values().all(|v| v.is_empty())),
         // [方案六] 0 = 关闭新流限速，整条路径在 TC 里短路返回。
         new_flow_limit: config.general.new_flow_limit,
         // Steering mark：内核打 mark / 校验 cb[0] 与用户态 fwmark rule 同源。
@@ -601,6 +602,9 @@ pub fn load_and_attach(
         port_route: HashMap::try_from(take_map(&mut ebpf, "PORT_ROUTE")?)?,
         cgroup_rules: HashMap::try_from(take_map(&mut ebpf, "CGROUP_RULES")?)?,
         uid_rules: HashMap::try_from(take_map(&mut ebpf, "UID_RULES")?)?,
+        lan_v4: LpmTrie::try_from(take_map(&mut ebpf, "LAN_V4")?)?,
+        lan_v6: LpmTrie::try_from(take_map(&mut ebpf, "LAN_V6")?)?,
+        lan_mac: HashMap::try_from(take_map(&mut ebpf, "LAN_MAC")?)?,
         flow_track: HashMap::try_from(take_map(&mut ebpf, "FLOW_TRACK")?)?,
         cidr_v4: LpmTrie::try_from(take_map(&mut ebpf, "CIDR_V4")?)?,
         cidr_v6: LpmTrie::try_from(take_map(&mut ebpf, "CIDR_V6")?)?,
@@ -610,7 +614,7 @@ pub fn load_and_attach(
         datapath_stats: PerCpuArray::try_from(take_map(&mut ebpf, "DATAPATH_STATS")?)?,
         // [方案十一] per-node 流量计数。
         node_stats: PerCpuArray::try_from(take_map(&mut ebpf, "NODE_STATS")?)?,
-        // 启动期 config.rules 写过的 key，供热重载打墓碑。
+        // 启动期 config.route 写过的 key，供热重载打墓碑。
         config_keys: ConfigKeys::default(),
     };
     let listen_sockets = SockMap::try_from(take_map(&mut ebpf, "LISTEN_SOCKETS")?)?;

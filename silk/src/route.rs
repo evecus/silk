@@ -84,7 +84,7 @@ pub struct Rules {
 
 impl Rules {
     pub fn new(
-        default_verdict: &str,
+        default: Verdict,
         rules: &[crate::config::Rule],
         nodes: &[String],
     ) -> Result<Rules> {
@@ -130,13 +130,13 @@ impl Rules {
                         verdict,
                     });
                 }
-                "cidr" | "port" => {}
+                "cidr" | "port" | "final" => {}
                 other => anyhow::bail!("unknown rule kind: {other}"),
             }
         }
 
         Ok(Rules {
-            default: Verdict::parse(default_verdict, nodes)?,
+            default,
             domain_rules,
             binary_sets,
             domain_rule_count,
@@ -304,6 +304,13 @@ pub struct StaticMaps {
     pub cgroup_rules: HashMap<MapData, u64, u8>,
     /// socket owner uid -> UID_MODE_* (written once by `uid.rs`).
     pub uid_rules: HashMap<MapData, u32, u8>,
+    /// `lan:` device policy by source IPv4 prefix (longest prefix wins),
+    /// written once by `lan.rs`.
+    pub lan_v4: aya::maps::lpm_trie::LpmTrie<MapData, [u8; 4], u8>,
+    /// `lan:` device policy by source IPv6 prefix.
+    pub lan_v6: aya::maps::lpm_trie::LpmTrie<MapData, [u8; 16], u8>,
+    /// `lan:` device policy by source MAC (exact match).
+    pub lan_mac: HashMap<MapData, [u8; 6], u8>,
     /// Capture-time flow records; userspace reads the node verdict from it.
     pub flow_track: HashMap<MapData, FlowKey, TrackEntry>,
     pub cidr_v4: aya::maps::lpm_trie::LpmTrie<MapData, [u8; 4], RouteEntry>,
@@ -432,6 +439,39 @@ impl StaticMaps {
                 .insert(&Key::new(plen as u32, v6.octets()), e, 0)?;
         } else {
             anyhow::bail!("bad CIDR: {value}");
+        }
+        Ok(())
+    }
+
+    /// Write one `lan:` device rule into the kernel maps. `mode` is the
+    /// encoded verdict (LAN_MODE_BYPASS or VERDICT_NODE_BASE + i). Values are
+    /// plain `u8` (not RouteEntry): device rules are static like the uid
+    /// rules and take no part in the generation switch.
+    pub fn insert_lan_rule(
+        &mut self,
+        target: &crate::config::LanTarget,
+        mode: u8,
+    ) -> Result<()> {
+        match *target {
+            crate::config::LanTarget::Mac(mac) => {
+                self.lan_mac.insert(mac, mode, 0)?;
+            }
+            crate::config::LanTarget::Host(ip) => match ip {
+                std::net::IpAddr::V4(a) => {
+                    self.lan_v4.insert(&Key::new(32, a.octets()), mode, 0)?;
+                }
+                std::net::IpAddr::V6(a) => {
+                    self.lan_v6.insert(&Key::new(128, a.octets()), mode, 0)?;
+                }
+            },
+            crate::config::LanTarget::Net(ip, plen) => match ip {
+                std::net::IpAddr::V4(a) => {
+                    self.lan_v4.insert(&Key::new(plen as u32, a.octets()), mode, 0)?;
+                }
+                std::net::IpAddr::V6(a) => {
+                    self.lan_v6.insert(&Key::new(plen as u32, a.octets()), mode, 0)?;
+                }
+            },
         }
         Ok(())
     }

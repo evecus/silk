@@ -16,7 +16,7 @@ use crate::fakeip::FakeIpPool;
 use crate::listener::{create_reply_socket, orig_dst_tcp};
 use crate::names::NameCache;
 use crate::outbound::{BoxStream, Nodes, UdpUpstream};
-use crate::rules::{SharedRules, StaticMaps, Verdict};
+use crate::route::{SharedRules, StaticMaps, Verdict};
 use crate::sniffer;
 use anyhow::{Context, Result};
 use silk_ebpf_common::DNS_PORT;

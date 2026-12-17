@@ -7,8 +7,6 @@ general:
   lan: auto
   # WAN capture interface (host mode): captures locally-originated egress.
   wan: auto
-  # Verdict when no rule matches: "direct" | "block" | a node name.
-  default: hy2
   # 日志等级: off | error | warn | info | debug | trace,默认 info。
   # 环境变量 RUST_LOG 若已设置,优先于此项。
   log: info
@@ -87,9 +85,8 @@ general:
   # 原子切换，无需重载 eBPF hook。domain 规则由 DNS 引擎按每次查询匹配，
   # 本来就即时生效。
 
-nodes:
-  # 列表形式：type 选择协议，name 唯一，被 rules / cgroups / general.default
-  # 引用。同一 type 可以配置多个不同 name 的节点；用不到的协议不用写。
+node:
+  # 列表形式：type 选择协议，name 唯一，被 route / wan.cgroup 引用。同一 type 可以配置多个不同 name 的节点；用不到的协议不用写。
   - type: socks            # 等价于 socks5
     server: 127.0.0.1:1080
     name: socks
@@ -190,25 +187,42 @@ sniff:
   dial_by_domain: true    # 按域名拨号,由代理出口自己解析
 
 # 按进程豁免/强制(cgroup v2,仅本机流量),路径相对 /sys/fs/cgroup。
-# 按处理方式分组:键是 bypass(永不捕获,直连) 或 节点名(公网流量强制走该节点,
-# block 仍然生效),值是该处理方式下的 cgroup 列表。同一个 cgroup 不能出现在两组里。
-# 裸服务名是 system.slice/<name>.service 的简写;其他特殊路径必须完整配置
-# (如 user-1000.slice/session-c1.scope、machine.slice/docker-abc123.scope)。
-# 规则覆盖整个子树,最深匹配者胜;id 在服务重启后每 3s 自动重新解析。
-cgroups:
-  bypass:                                    # 永不被捕获,始终直连
-    - system.slice/frps.service
-    - user-1000.slice/session-c1.scope
-  hy2:                                       # 公网流量强制走节点 hy2
-    - qbittorrent                            # == system.slice/qbittorrent.service
-    - machine.slice/docker-abc123.scope
+# 本机(WAN 方向)流量的按策略豁免/强制,与 lan: 同级。两个可选子键:
+#   cgroups  按 cgroup v2 路径(进程);user 按 socket 属主 uid(用户)。
+#   两者写法一致:键是 bypass 或 节点名,值是目标列表;同一目标不能出现在
+#   两组里。同时命中 cgroups 和 user 规则时,cgroups 规则优先。
+# wan:
+#   cgroups:                                 # 按进程(覆盖整个子树,最深匹配者胜)
+#     bypass:                                # 永不被捕获,始终直连
+#       - system.slice/frps.service
+#       - user-1000.slice/session-c1.scope
+#     hy2:                                   # 公网流量强制走节点 hy2
+#       - qbittorrent                        # == system.slice/qbittorrent.service
+#       - machine.slice/docker-abc123.scope
+#   user:                                    # 按用户(uid 数字或用户名,启动时解析)
+#     bypass: [0, chrony]                    # 永不被捕获,始终直连
+#     hy2: [1000, alice]                     # 公网流量强制走节点 hy2
 
-# 按用户(socket 属主 uid)豁免/强制,仅本机流量。写法同 cgroups:键是 bypass 或 节点名,
-# 值是 uid 数字或用户名(启动时解析)。同一个 uid 只能出现在一组里;
-# 同时命中 cgroup 规则和 uid 规则时,cgroup 规则优先。没有 gid 匹配。
-# user:
-#   bypass: [0, chrony]                      # 永不被捕获,始终直连
-#   hy2: [1000, alice]                       # 公网流量强制走节点 hy2
+# 按局域网设备豁免/强制,仅转发的 LAN 流量(general.lan 网关模式),与 wan 同级。
+# 键是 bypass 或 节点名,值是设备列表,支持三种写法(可混用):
+#   - 裸 IP        192.168.1.10 / 2001:db8::5        精确到一台设备
+#   - IP 段(CIDR)  192.168.2.0/24                    一段地址,最长前缀匹配
+#   - MAC 地址     aa:bb:cc:dd:ee:ff (也可 aa-bb-..)  精确到网卡
+# 匹配的是包的"源"(LAN 设备发出的方向)。MAC 规则优先于 IP 规则:设备换了
+# DHCP 分到的地址,策略不变。整个匹配在内核 eBPF(TC)里完成:
+#   bypass        该设备所有流量原栈放行,永不进入代理(内核态直连);
+#   节点名        该设备的公网目的地强制走该节点(block 仍拦截、DNS 劫持
+#                 与 local/private 目的地不受影响,语义同 wan 的豁免/强制)。
+# 规则启动时写入内核,改了需要重启 silk(SIGHUP 热重载不含设备规则)。
+# 同一设备(按 MAC 字节 / 掩码后的 CIDR 归一)不能出现在两组里。
+# lan:
+#   bypass:                                  # 永不被捕获,始终直连
+#     - 192.168.1.20                         # NAS / 打印机等本地设备
+#     - 192.168.3.0/24                       # 整个访客网段直连
+#   hy2:                                     # 公网流量强制走节点 hy2
+#     - aa:bb:cc:dd:ee:ff                    # 按网卡 MAC,换 IP 不失效
+#     - 192.168.1.100                        # 按当前 IP
+#     - 192.168.4.0/24                       # 按网段
 
 # 规则按处理方式分组,每条一行 "kind,value,verdict",从上到下匹配,首条命中即止。
 # verdict 可以是 direct / block / 节点名字:
@@ -220,9 +234,12 @@ cgroups:
 #   source  文本规则集(纯列表或 sing-box JSON),按 verdict 展开
 #   binary  ARST FST 规则集(无后缀二进制文件,silk --convert-ruleset 生成,
 #           按 ARST 魔数自动识别)
-rules:
+#   final   兜底,两字段写法 "final,<verdict>",没有匹配项时生效;
+#           只能有一条,不写则缺省 direct(取代原 general.default)
+route:
   - cidr,10.0.0.0/8,direct
   - domain,cn,direct
   - source,/etc/silk/geosite-google.json,hy2
   - binary,/etc/silk/cn-domain,vless
   - port,25,block
+  - final,hy2

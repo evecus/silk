@@ -12,7 +12,7 @@
 //! 时钟基准必须与内核的 `bpf_ktime_get_ns()` 一致，所以这里用
 //! `CLOCK_MONOTONIC`（不是 `Instant`，也不是墙钟）。
 
-use crate::rules::StaticMaps;
+use crate::route::StaticMaps;
 use aya::maps::{MapData, PerCpuArray};
 use silk_ebpf_common::{
     DNS_PORT, DNS_TRACK_IDLE_NS, FLOW_TRACK_IDLE_NS, FlowKey, IPPROTO_UDP, NODE_STATS_LEN,

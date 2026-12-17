@@ -9,7 +9,7 @@
 //! 数据面侧对应 `silk-ebpf/src/routing.rs` 的 `live_verdict()`：只有世代
 //! 匹配（或 0 = 通配）的条目才生效。
 
-use crate::rules::{parse_v4_cidr, parse_v6_cidr, ConfigKeys, Verdict};
+use crate::route::{parse_v4_cidr, parse_v6_cidr, ConfigKeys, Verdict};
 use anyhow::{Context, Result};
 
 /// 编译后的静态规则快照。元素是 `(prefix_len, addr_bytes, verdict)` /
@@ -83,7 +83,7 @@ impl CompiledRules {
 pub async fn reload(
     path: &str,
     nodes: &[String],
-    maps: &std::sync::Arc<tokio::sync::Mutex<crate::rules::StaticMaps>>,
+    maps: &std::sync::Arc<tokio::sync::Mutex<crate::route::StaticMaps>>,
 ) {
     let compiled = match load(path, nodes) {
         Ok(c) => c,

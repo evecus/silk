@@ -325,7 +325,7 @@ pub fn compiled_to_rules(compiled: &CompiledRuleSet, verdict: &str) -> Vec<crate
 }
 
 /// Read the IPv4/IPv6 CIDR sections of an ARST binary ruleset.
-/// Domain FST sections are ignored here (they are loaded by `rules.rs`).
+/// Domain FST sections are ignored here (they are loaded by `route.rs`).
 pub fn read_ars_cidrs(data: &[u8]) -> Result<(Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>)> {
     const HEADER: usize = 14;
     const SEC_HEADER: usize = 9;

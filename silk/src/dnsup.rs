@@ -596,7 +596,7 @@ mod tests {
     fn spec_default_rules() {
         let dns = |extra: &str| -> Result<DnsSpec> {
             let cfg = crate::config::parse(&format!(
-                "general: {{default: direct}}\ndns: {{{extra}}}\n"
+                "general: {{}}\ndns: {{{extra}}}\n"
             ))
             .map(|c| c.dns);
             DnsSpec::from_config(&cfg?)

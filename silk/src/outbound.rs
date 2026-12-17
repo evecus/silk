@@ -39,8 +39,8 @@ impl Nodes {
 
     /// Resolve the node for a flow: the chosen verdict if it names a node,
     /// else the default node, else error.
-    pub fn pick(&self, chosen: Option<crate::rules::Verdict>, default: crate::rules::Verdict) -> Result<(u8, &Arc<Outbound>)> {
-        use crate::rules::Verdict;
+    pub fn pick(&self, chosen: Option<crate::route::Verdict>, default: crate::route::Verdict) -> Result<(u8, &Arc<Outbound>)> {
+        use crate::route::Verdict;
         for v in [chosen, Some(default)].into_iter().flatten() {
             if let Verdict::Node(i) = v
                 && let Some(o) = self.get(i) {

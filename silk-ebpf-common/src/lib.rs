@@ -61,6 +61,11 @@ pub const CGROUP_MODE_BYPASS: u8 = 1;
 /// the cgroup modes (`CGROUP_MODE_BYPASS` or a node verdict). A matching
 /// cgroup rule takes precedence over the uid rule.
 pub const UID_MODE_BYPASS: u8 = CGROUP_MODE_BYPASS;
+/// Per-LAN-device policy (`LAN_V4` / `LAN_V6` / `LAN_MAC`): same encoding as
+/// the cgroup/uid modes (`LAN_MODE_BYPASS` or a node verdict). Rules match on
+/// the *source* address / MAC of forwarded LAN traffic, so they only apply on
+/// the LAN ingress path (host-originated traffic is covered by cgroup/uid).
+pub const LAN_MODE_BYPASS: u8 = CGROUP_MODE_BYPASS;
 /// Deepest cgroup hierarchy level searched for a matching ancestor rule.
 pub const CGROUP_MAX_DEPTH: i32 = 12;
 
@@ -158,8 +163,10 @@ pub struct Param {
     /// silk0peer（跳过 CPU backlog）。需要内核 >= 6.8（CVE-2025-37959
     /// 修复），由用户态按内核版本决定；只用于 ingress，egress 不支持。
     pub use_redirect_peer: u8,
-    /// 显式填充：Pod 载荷不允许隐式 padding（honk datapath.md 的 ABI 约束）。
-    pub _pad: u8,
+    /// 1 = 配置了 `lan:` 设备分流规则（LAN_V4/LAN_V6/LAN_MAC 非空），
+    /// 数据面才会按源 IP/MAC 查设备表；0 = 跳过整段查表（热路径零开销）。
+    /// 占用原 `_pad` 字节，ABI 大小不变。
+    pub lan_rules: u8,
     /// 每源每秒新流预算（0 = 关闭）。仅作用于 LAN ingress 的缓存未命中
     /// 包，豁免 DNS 与分片；对齐 honk 的 NEW_FLOW_LIMIT_PER_CPU_SECOND。
     pub new_flow_limit: u32,
@@ -181,7 +188,7 @@ impl Param {
         flow_cache: 1,
         udp_workers: UDP_LISTENER_MAX as u8,
         use_redirect_peer: 0,
-        _pad: 0,
+        lan_rules: 0,
         new_flow_limit: NEW_FLOW_LIMIT_DEFAULT,
         mark: TPROXY_MARK,
     };

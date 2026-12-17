@@ -86,7 +86,7 @@ impl FakeIpPool {
         exclude: &[String],
         store: Option<Arc<Store>>,
     ) -> Result<Self> {
-        let (net, plen) = crate::rules::parse_v4_cidr(cidr.trim())
+        let (net, plen) = crate::route::parse_v4_cidr(cidr.trim())
             .with_context(|| format!("fakeip range {cidr:?}"))?;
         if !(8..=30).contains(&plen) {
             bail!("fakeip range {cidr}: prefix length must be 8..=30");
@@ -124,7 +124,7 @@ impl FakeIpPool {
     /// prefix must leave at least as many host bits as the IPv4 range has,
     /// because the slot offset is added to its base.
     pub fn with_v6(mut self, cidr6: &str) -> Result<Self> {
-        let (net, plen) = crate::rules::parse_v6_cidr(cidr6.trim())
+        let (net, plen) = crate::route::parse_v6_cidr(cidr6.trim())
             .with_context(|| format!("fakeip range6 {cidr6:?}"))?;
         let host_bits = (self.end - self.start + 3).trailing_zeros(); // v4 host bits (usable = 2^n - 2)
         if plen < 8 || plen as u32 > 128 - host_bits {

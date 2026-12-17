@@ -8,7 +8,7 @@ use crate::fakeip::FakeIpPool;
 use crate::listener::create_reply_socket;
 use crate::names::NameCache;
 use crate::outbound::Nodes;
-use crate::rules::{SharedRules, StaticMaps, Verdict};
+use crate::route::{SharedRules, StaticMaps, Verdict};
 use crate::store::{DnsRow, Store};
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet};
@@ -243,7 +243,7 @@ impl DnsEngine {
         payload: &[u8],
         _client: SocketAddr,
         _orig: SocketAddr,
-        maps: &Arc<Mutex<crate::rules::StaticMaps>>,
+        maps: &Arc<Mutex<crate::route::StaticMaps>>,
     ) -> Result<Vec<u8>> {
         let qname = query_name(payload).unwrap_or_default();
         let qtype = query_type(payload).unwrap_or(0);
@@ -264,7 +264,7 @@ impl DnsEngine {
         payload: &[u8],
         client: SocketAddr,
         orig: SocketAddr,
-        maps: Arc<Mutex<crate::rules::StaticMaps>>,
+        maps: Arc<Mutex<crate::route::StaticMaps>>,
     ) -> Result<()> {
         let response = self.answer(payload, client, orig, &maps).await?;
 
@@ -329,7 +329,7 @@ impl DnsEngine {
     }
 
     /// Synthesize a fake answer when fake-IP is on, the name passes the
-    /// filters and its effective verdict (rule, else `general.default`) is a
+    /// filters and its effective verdict (rule, else `route` `final`) is a
     /// node. A -> fake IPv4 address; AAAA -> the mirrored fake IPv6 address
     /// when `range6` is configured, else an empty NOERROR so clients use A.
     /// HTTPS/SVCB (their hints would carry real addresses / ECH keys that
@@ -385,7 +385,7 @@ impl DnsEngine {
         self.query_direct(payload).await
     }
 
-    /// No domain rule matched. Follow `general.default`:
+    /// No domain rule matched. Follow the `final` verdict (the catch-all):
     /// - default is a node name and `remote` is configured → use remote
     ///   only (no domestic fallback when it fails)
     /// - otherwise → use domestic upstream
@@ -631,10 +631,10 @@ mod tests {
     }
 
     fn engine(store: Option<Arc<Store>>) -> DnsEngine {
-        let cfg = crate::config::parse("general: {default: direct}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
+        let cfg = crate::config::parse("general: {}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
         let nodes = Arc::new(Nodes::build(&cfg, &[]).unwrap());
         let rules: SharedRules =
-            Arc::new(Mutex::new(crate::rules::Rules::new("direct", &[], &[]).unwrap()));
+            Arc::new(Mutex::new(crate::route::Rules::new(crate::route::Verdict::Direct, &[], &[]).unwrap()));
         DnsEngine::new(
             dnsup::DnsSpec {
                 upstream: Upstream::parse("1.1.1.1:53").unwrap(),

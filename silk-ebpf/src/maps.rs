@@ -13,6 +13,7 @@ use aya_ebpf::macros::{btf_map, map};
 use aya_ebpf::maps::lpm_trie::LpmTrie;
 use aya_ebpf::Global;
 use aya_ebpf_bindings::helpers::{bpf_get_socket_uid, bpf_sk_fullsock, bpf_skb_ancestor_cgroup_id};
+use crate::packet::Pkt;
 use silk_ebpf_common::{
     CGROUP_MAX_DEPTH, DomainRouteEntry, FlowDecisionEntry, FlowKey, FragmentKey, FragmentVerdict,
     NewFlowWindow, NodeStats, Param, RouteEntry, StatsCounters, TrackEntry, CONTROL_MARK,
@@ -142,6 +143,21 @@ pub static CGROUP_RULES: HashMap<u64, u8, 1024, 0> = HashMap::new();
 #[btf_map]
 pub static UID_RULES: HashMap<u32, u8, 1024, 0> = HashMap::new();
 
+/// LAN device policy by source IPv4 prefix (`lan:` config): longest prefix
+/// match, value LAN_MODE_* (bypass or a node verdict). A bare IP is a /32.
+#[map]
+pub static LAN_V4: LpmTrie<[u8; 4], u8> = LpmTrie::with_max_entries(4096, 0);
+
+/// LAN device policy by source IPv6 prefix (`lan:` config).
+#[map]
+pub static LAN_V6: LpmTrie<[u8; 16], u8> = LpmTrie::with_max_entries(4096, 0);
+
+/// LAN device policy by source MAC (`lan:` config). Exact match; only L2
+/// frames carry a MAC, so L3 devices (PPP / WireGuard / raw-IP modems) fall
+/// through to the IP tables.
+#[btf_map]
+pub static LAN_MAC: HashMap<[u8; 6], u8, 1024, 0> = HashMap::new();
+
 /// Userspace marks every control-plane dial socket (SOCKS5, DNS upstream)
 /// both with skb mark CONTROL_MARK (SO_MARK, reflected on egress) and with
 /// this sk_storage flag; `wan_egress` passes marked sockets so the proxy
@@ -196,4 +212,35 @@ pub fn cgroup_mode(skb: *mut aya_ebpf_bindings::bindings::__sk_buff) -> u8 {
         }
     }
     mode
+}
+
+/// LAN device policy for the *source* of a forwarded packet (0 = no rule).
+/// MAC wins over IP: a MAC entry is the more specific device identity, and a
+/// device that changes its DHCP-assigned address keeps its policy. IPv4 and
+/// IPv6 are separate longest-prefix tries keyed on the v4-mapped source.
+#[inline(always)]
+pub fn lan_mode(pkt: &Pkt) -> u8 {
+    // L2 frames only: on L3 links (ARPHRD_RAWIP) the parser leaves smac at 0.
+    if pkt.smac != [0u8; 6] {
+        if let Some(m) = LAN_MAC.get_ptr(&pkt.smac) {
+            let m = unsafe { *m };
+            if m != 0 {
+                return m;
+            }
+        }
+    }
+    if pkt.src_ip[0..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
+        let mut v4 = [0u8; 4];
+        v4.copy_from_slice(&pkt.src_ip[12..16]);
+        if let Some(m) = LAN_V4.get(aya_ebpf::maps::lpm_trie::Key::new(32, v4)) {
+            return *m;
+        }
+    } else {
+        let mut v6 = [0u8; 16];
+        v6.copy_from_slice(&pkt.src_ip);
+        if let Some(m) = LAN_V6.get(aya_ebpf::maps::lpm_trie::Key::new(128, v6)) {
+            return *m;
+        }
+    }
+    0
 }
