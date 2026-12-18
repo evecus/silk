@@ -246,6 +246,27 @@ impl UidSpec {
 }
 
 impl Config {
+    /// Resolve the file-path entries (`source`/`list`/`binary` ruleset files
+    /// and `dns.store`) against `base`. Absolute paths and empty values pass
+    /// through unchanged. Only `-d` runs call this: with `--config` the paths
+    /// are used exactly as written.
+    pub fn absolutize_paths(&mut self, base: &std::path::Path) {
+        let join = |p: &str| -> String {
+            if p.trim().is_empty() || std::path::Path::new(p).is_absolute() {
+                return p.to_string();
+            }
+            base.join(p).to_string_lossy().into_owned()
+        };
+        for r in &mut self.rules {
+            if matches!(r.kind.as_str(), "source" | "list" | "binary") {
+                r.value = join(&r.value);
+            }
+        }
+        if let Some(s) = &mut self.dns.store {
+            *s = join(s);
+        }
+    }
+
     /// Per-uid rules with user names resolved to numeric uids.
     pub fn uid_rules(&self) -> Result<Vec<UidRule>> {
         let mut out = Vec::new();
@@ -1269,6 +1290,34 @@ route:
         assert!(parse(&w("nope:\n      - a")).is_err());
         assert!(parse(&w("bypass: [qbittorrent]\n    hy2: [system.slice/qbittorrent.service]")).is_err());
         assert!(parse(&w("qbittorrent: hy2")).is_err());
+    }
+
+    #[test]
+    fn absolutize_paths_only_touches_file_paths() {
+        let base = std::path::Path::new("/etc/silk");
+        let mut c = parse(
+            "general: {}\ndns: {upstream: '1.1.1.1:53', store: cache.redb}\n\
+             node: [{type: socks, server: '127.0.0.1:1', name: n}]\n\
+             route:\n\
+             - cidr,10.0.0.0/8,direct\n\
+             - binary,cn-domain,n\n\
+             - source,/abs/geosite.json,direct\n",
+        )
+        .unwrap();
+        c.absolutize_paths(base);
+        // Ruleset files: relative joined, absolute kept, cidr untouched.
+        assert_eq!(c.rules[0].value, "10.0.0.0/8");
+        assert_eq!(c.rules[1].value, "/etc/silk/cn-domain");
+        assert_eq!(c.rules[2].value, "/abs/geosite.json");
+        // dns.store joined.
+        assert_eq!(c.dns.store.as_deref(), Some("/etc/silk/cache.redb"));
+        // Absolute store path and empty value pass through.
+        let mut c2 = parse("general: {}\ndns: {upstream: '1.1.1.1:53', store: /var/lib/silk.redb}\n").unwrap();
+        c2.absolutize_paths(base);
+        assert_eq!(c2.dns.store.as_deref(), Some("/var/lib/silk.redb"));
+        let mut c3 = parse("general: {}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
+        c3.absolutize_paths(base);
+        assert!(c3.dns.store.is_none());
     }
 
     #[test]

@@ -50,11 +50,55 @@ struct Args {
     #[arg(short, long, default_value = "/etc/silk/config.yaml")]
     config: String,
 
+    /// Run-directory mode: silk picks the YAML config inside this directory
+    /// (`config.yaml` / `config.yml` first, else the single `*.yaml|*.yml`
+    /// file) and relative paths in the config (ruleset files, `dns.store`)
+    /// resolve against the directory. Only `-d` supports relative paths;
+    /// `--config` keeps paths as written.
+    #[arg(short = 'd', long, conflicts_with = "config")]
+    dir: Option<String>,
+
     /// Convert a source ruleset (list or sing-box JSON) to a binary ruleset
     /// (no file suffix) and exit.
     /// Usage: silk --convert-ruleset in.json /etc/silk/cn-domain
     #[arg(long, num_args = 2, value_names = ["INPUT", "OUTPUT"])]
     convert_ruleset: Option<Vec<String>>,
+}
+
+/// `-d` mode: pick the config file inside `dir`. `config.yaml` / `config.yml`
+/// win over everything; otherwise the directory must contain exactly one
+/// `*.yaml` / `*.yml` file (ambiguity is an error, not a guess).
+fn find_config_in_dir(dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    for name in ["config.yaml", "config.yml"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("read dir {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("yaml") | Some("yml")
+                )
+        })
+        .collect();
+    found.sort();
+    match found.as_slice() {
+        [] => anyhow::bail!(
+            "no config.yaml/config.yml or *.yaml/*.yml file in {}",
+            dir.display()
+        ),
+        [p] => Ok(p.clone()),
+        many => anyhow::bail!(
+            "multiple yaml configs in {}: {} — rename one to config.yaml or use -c",
+            dir.display(),
+            many.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        ),
+    }
 }
 
 /// Resolve a node's server address. Done before any eBPF hook is attached so
@@ -123,9 +167,22 @@ async fn main() -> Result<()> {
         ruleset::convert_source_to_ars(input, output)?;
         return Ok(());
     }
+    // `-d` mode: the config lives in the directory and relative paths inside
+    // it resolve against that directory (hot reload keeps the same base).
+    let run_dir: Option<std::path::PathBuf> = match &args.dir {
+        Some(d) => Some(std::fs::canonicalize(d).with_context(|| format!("dir {d}"))?),
+        None => None,
+    };
+    let config_path: String = match &run_dir {
+        Some(d) => find_config_in_dir(d)?.to_string_lossy().into_owned(),
+        None => args.config.clone(),
+    };
     let raw =
-        std::fs::read_to_string(&args.config).with_context(|| format!("read {}", args.config))?;
-    let config = config::parse(&raw).with_context(|| format!("config {}", args.config))?;
+        std::fs::read_to_string(&config_path).with_context(|| format!("read {}", config_path))?;
+    let mut config = config::parse(&raw).with_context(|| format!("config {}", config_path))?;
+    if let Some(d) = &run_dir {
+        config.absolutize_paths(d);
+    }
     let log_buffer = Arc::new(log_buffer::LogBuffer::new());
     init_logging(config.general.log, log_buffer.clone());
     let node_names = config.node_names();
@@ -420,7 +477,7 @@ async fn main() -> Result<()> {
                 tracing::info!("terminated; cleaning up");
             }
             _ = sighup.recv() => {
-                compiled::reload(&args.config, &node_names, &maps).await;
+                compiled::reload(&config_path, run_dir.as_deref(), &node_names, &maps).await;
                 continue;
             }
             r = &mut tcp_task => {
@@ -476,6 +533,33 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dir_mode_finds_yaml_config() {
+        let d = std::env::temp_dir().join(format!("silk-d-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // Empty directory: no config.
+        assert!(find_config_in_dir(&d).is_err());
+        // config.yaml wins over any other yaml file.
+        std::fs::write(d.join("other.yml"), "general: {}\n").unwrap();
+        std::fs::write(d.join("config.yaml"), "general: {}\n").unwrap();
+        let p = find_config_in_dir(&d).unwrap();
+        assert!(p.ends_with("config.yaml"));
+        // Without config.yaml: exactly one other yaml file is fine,
+        // two of them are ambiguous.
+        let d2 = d.join("sub");
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(d2.join("a.yml"), "general: {}\n").unwrap();
+        assert!(find_config_in_dir(&d2).unwrap().ends_with("a.yml"));
+        std::fs::write(d2.join("b.yaml"), "general: {}\n").unwrap();
+        assert!(find_config_in_dir(&d2).is_err());
+        // Non-yaml files are ignored.
+        let d3 = d.join("sub2");
+        std::fs::create_dir_all(&d3).unwrap();
+        std::fs::write(d3.join("notes.txt"), "x").unwrap();
+        assert!(find_config_in_dir(&d3).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn node(server: &str) -> config::NodeConfig {
         let yaml = format!(

@@ -419,6 +419,21 @@ sudo ./target/aarch64-unknown-linux-musl/release/silk -c /etc/silk/config.yaml
 Configuration is YAML (`serde_yaml_ng`); see `config.example.yaml`. The
 default path is `/etc/silk/config.yaml`.
 
+### Directory mode (`-d`)
+
+```sh
+sudo silk -d /etc/silk
+```
+
+silk picks the config inside the directory: `config.yaml` / `config.yml` if
+present, otherwise the single `*.yaml` / `*.yml` file (several of them is an
+error — rename one to `config.yaml` or fall back to `-c`). In this mode
+**relative paths in the config resolve against the directory**: ruleset files
+(`source` / `list` / `binary` values, e.g. `route: [binary,cn-domain,direct]`)
+and `dns.store`. Absolute paths pass through unchanged; `--config` mode keeps
+every path exactly as written (relative means relative to the CWD there). The
+same base applies when SIGHUP re-parses the config.
+
 ## Datapath hardening (aligned with honk)
 
 Four invariants ported from honk where the trimmed datapath had a real

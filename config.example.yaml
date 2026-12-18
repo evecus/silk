@@ -1,5 +1,8 @@
 # silk configuration (YAML)
 # Copy to /etc/silk/config.yaml or pass -c <path> (silk -c /etc/silk/config.yaml).
+# 也可用目录方式运行: silk -d /etc/silk —— 在该目录找 config.yaml(或唯一的
+# *.yaml/*.yml),且本文件里的相对路径(规则集文件、dns.store)以该目录为基准
+# 解析(仅 -d 支持; -c 模式下路径按写出的原样使用)。
 
 general:
   # LAN capture interface (gateway mode): "auto", a name, or omit/empty to

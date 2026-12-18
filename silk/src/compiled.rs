@@ -82,10 +82,11 @@ impl CompiledRules {
 /// 不变（fail-closed 到"沿用现有规则"），不会把半套规则推进数据面。
 pub async fn reload(
     path: &str,
+    base: Option<&std::path::Path>,
     nodes: &[String],
     maps: &std::sync::Arc<tokio::sync::Mutex<crate::route::StaticMaps>>,
 ) {
-    let compiled = match load(path, nodes) {
+    let compiled = match load(path, base, nodes) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(
@@ -117,8 +118,11 @@ pub async fn reload(
     }
 }
 
-fn load(path: &str, nodes: &[String]) -> Result<CompiledRules> {
+fn load(path: &str, base: Option<&std::path::Path>, nodes: &[String]) -> Result<CompiledRules> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
-    let config = crate::config::parse(&raw).with_context(|| format!("config {path}"))?;
+    let mut config = crate::config::parse(&raw).with_context(|| format!("config {path}"))?;
+    if let Some(b) = base {
+        config.absolutize_paths(b);
+    }
     CompiledRules::compile(&config, nodes)
 }
