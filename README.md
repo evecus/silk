@@ -194,6 +194,32 @@ no remote DNS round-trip delays the first packet.
   such as `systemd-resolved` caching an answer) gets or keeps whatever it got:
   real addresses take the normal path; fake ones are mapped as above.
 
+## API panel (read-only)
+
+Set `general.api` (listen address) and `general.api-secret` (password) to
+enable a small read-only web panel, e.g.:
+
+```yaml
+general:
+  api: ":9095"
+  api-secret: "change-me"
+```
+
+Point a browser at `http://<box>:9095/` — three tabs, 2 s polling, no
+dependencies (the page is embedded in the binary):
+
+| tab | contents | endpoint |
+| --- | --- | --- |
+| 总览 | interfaces, mark/generation, kernel counters, per-node traffic, DNS cache & fake-IP occupancy | `GET /api/overview` |
+| 连接 | live `FLOW_TRACK` connection table (verdict/node per flow) | `GET /api/connections` |
+| 日志 | last 500 log lines, incremental via `?after=<id>` | `GET /api/logs` |
+
+`POST /login {"secret": ...}` exchanges the password for an HttpOnly
+session cookie; API clients may send `Authorization: Bearer <token>`
+instead (the token is random per run). The panel is strictly read-only —
+config changes still go through the file + SIGHUP — and validation
+refuses to start it without a secret. Not enabled by default.
+
 ## Logging
 
 `general.log` sets the level: `off`, `error`, `warn`, `info` (default), `debug`
@@ -257,6 +283,32 @@ through the node a domain routes to (the default node for unmatched names).
 When `dns.remote` is set there is **no fallback** to the domestic resolver: if
 the proxied query fails the lookup fails (a `warn` is logged), so overseas names
 never leak to `dns.upstream`.
+
+## API panel (read-only)
+
+Set `general.api` (listen address) and `general.api-secret` (password) to
+enable a small read-only web panel, e.g.:
+
+```yaml
+general:
+  api: ":9095"
+  api-secret: "change-me"
+```
+
+Point a browser at `http://<box>:9095/` — three tabs, 2 s polling, no
+dependencies (the page is embedded in the binary):
+
+| tab | contents | endpoint |
+| --- | --- | --- |
+| 总览 | interfaces, mark/generation, kernel counters, per-node traffic, DNS cache & fake-IP occupancy | `GET /api/overview` |
+| 连接 | live `FLOW_TRACK` connection table (verdict/node per flow) | `GET /api/connections` |
+| 日志 | last 500 log lines, incremental via `?after=<id>` | `GET /api/logs` |
+
+`POST /login {"secret": ...}` exchanges the password for an HttpOnly
+session cookie; API clients may send `Authorization: Bearer <token>`
+instead (the token is random per run). The panel is strictly read-only —
+config changes still go through the file + SIGHUP — and validation
+refuses to start it without a secret. Not enabled by default.
 
 ## Logging
 

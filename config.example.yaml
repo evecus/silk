@@ -16,6 +16,14 @@ general:
   # always stay in sync.
   #mark: 0x2027
 
+  # 只读 API 面板监听地址("host:port",如 ":9095")。不写 = 不启动。
+  # 面板含 总览/连接/日志 三页,浏览器访问 http://<ip>:9095/,JSON 接口
+  # 在 /api/*(overview / connections / logs)。必须配合 api-secret。
+  #api: ":9095"
+  # 面板密码。POST /login 换取 HttpOnly cookie,API 客户端也可用
+  # Authorization: Bearer(登录后页面会保持会话)。配了 api 就必须配它。
+  #api-secret: "change-me"
+
   # [方案一] 每流判决缓存（默认 true）：同一条流的后续包直接复用内核里
   # 缓存的判决，不再逐包查 4 张规则表；已判 DIRECT 的包再打高位 mark，
   # 二次进入 capture hook 时直接短路。排查分流问题时可设 false。

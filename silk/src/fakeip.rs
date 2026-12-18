@@ -168,6 +168,16 @@ impl FakeIpPool {
         (n >= self.start as u128 && n <= self.end as u128).then_some(n as u32)
     }
 
+    /// Occupied slot count, for the API panel.
+    pub fn used(&self) -> usize {
+        self.inner.lock().unwrap().by_ip.len()
+    }
+
+    /// Total slot count of the IPv4 ring (one slot per fake address).
+    pub fn capacity(&self) -> u64 {
+        u64::from(self.end - self.start) + 1
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap().by_ip.len()

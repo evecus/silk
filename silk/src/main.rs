@@ -7,6 +7,7 @@
 // Flow tables are plain nested std types; aliases would not clarify them.
 #![allow(clippy::type_complexity)]
 
+mod api;
 mod bpf_raw;
 mod cgroup;
 mod compiled;
@@ -18,6 +19,7 @@ mod fakeip;
 mod hysteria2;
 mod lan;
 mod listener;
+mod log_buffer;
 mod logsafe;
 mod maintenance;
 mod names;
@@ -95,16 +97,18 @@ fn capture_interface(spec: &Option<String>) -> Result<Option<(String, u32)>> {
 /// `general.log` sets silk's own level. Third-party crates (quinn, hyper,
 /// rustls, ...) are held at `error`: their messages can carry peer addresses
 /// we cannot filter. `RUST_LOG`, when set, wins over everything.
-fn init_logging(level: config::LogLevel) {
+fn init_logging(level: config::LogLevel, logs: Arc<log_buffer::LogBuffer>) {
     let default = match level {
         config::LogLevel::Off => "off".to_string(),
         l => format!("error,silk={}", l.directive()),
     };
+    let buf = logs.clone();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default)),
         )
+        .with_writer(move || log_buffer::LogWriter { buf: buf.clone() })
         .init();
 }
 
@@ -112,7 +116,7 @@ fn init_logging(level: config::LogLevel) {
 async fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(pair) = args.convert_ruleset {
-        init_logging(config::LogLevel::Info);
+        init_logging(config::LogLevel::Info, Arc::new(log_buffer::LogBuffer::new()));
         let input = std::path::Path::new(&pair[0]);
         let output = std::path::Path::new(&pair[1]);
         ruleset::convert_source_to_ars(input, output)?;
@@ -121,7 +125,8 @@ async fn main() -> Result<()> {
     let raw =
         std::fs::read_to_string(&args.config).with_context(|| format!("read {}", args.config))?;
     let config = config::parse(&raw).with_context(|| format!("config {}", args.config))?;
-    init_logging(config.general.log);
+    let log_buffer = Arc::new(log_buffer::LogBuffer::new());
+    init_logging(config.general.log, log_buffer.clone());
     let node_names = config.node_names();
 
     if unsafe { libc::geteuid() } != 0 {
@@ -274,6 +279,40 @@ async fn main() -> Result<()> {
         store.clone(),
     ));
     dns.restore(&maps).await;
+
+    // API 面板（只读）：配置了 general.api 才启动。共享同一份 StaticMaps
+    // 与日志环形缓冲；map 读取走 spawn_blocking，与 janitor/DNS 发布互不
+    // 阻塞数据面。
+    if !config.general.api.is_empty() {
+        let (rule_counts, domain_rules) = {
+            let m = maps.lock().await;
+            (api::RuleCounts::from(&m.config_keys), rules.lock().await.domain_rule_count)
+        };
+        let mut rule_counts = rule_counts;
+        rule_counts.domain = domain_rules;
+        let info = api::Info {
+            lan: lan.as_ref().map(|(n, _)| n.clone()),
+            wan: wan.as_ref().map(|(n, _)| n.clone()),
+            mark: config.general.mark,
+            node_names: node_names.clone(),
+            final_verdict: config
+                .rules
+                .iter()
+                .find(|r| r.kind == "final")
+                .map(|r| r.verdict.clone())
+                .unwrap_or_else(|| "direct".into()),
+            rule_counts,
+        };
+        tokio::spawn(api::serve(
+            config.general.api.clone(),
+            config.general.api_secret.clone(),
+            maps.clone(),
+            log_buffer.clone(),
+            Some(dns.clone()),
+            rules.clone(),
+            info,
+        ));
+    }
     let tcp_ctx = Arc::new(relay::TcpCtx {
         nodes: nodes.clone(),
         default: default_verdict,

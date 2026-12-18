@@ -101,7 +101,7 @@ pub fn spawn(
 }
 
 /// 单调时钟纳秒，与 `bpf_ktime_get_ns()` 同一基准。
-fn monotonic_ns() -> u64 {
+pub(crate) fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -113,7 +113,7 @@ fn monotonic_ns() -> u64 {
 }
 
 /// [方案十一] verdict 值 -> 人能读的名字。
-fn verdict_label(verdict: u8, node_names: &[String]) -> String {
+pub(crate) fn verdict_label(verdict: u8, node_names: &[String]) -> String {
     match verdict {
         VERDICT_DIRECT => "direct".to_string(),
         VERDICT_BLOCK => "block".to_string(),
@@ -218,7 +218,7 @@ fn sweep(maps: &Arc<Mutex<StaticMaps>>) -> SweepResult {
 
 /// [方案十一] 对 256 个 verdict 槽位逐个按 CPU 求和，只保留有流量的。
 /// 一次 30 s 才扫一轮，256 次 syscall 的开销可以忽略。
-fn aggregate_nodes(map: &PerCpuArray<MapData, NodeStats>) -> Vec<(u8, NodeStats)> {
+pub(crate) fn aggregate_nodes(map: &PerCpuArray<MapData, NodeStats>) -> Vec<(u8, NodeStats)> {
     let mut out = Vec::new();
     for idx in 0..NODE_STATS_LEN {
         let Ok(values) = map.get(&idx, 0) else {
@@ -239,7 +239,7 @@ fn aggregate_nodes(map: &PerCpuArray<MapData, NodeStats>) -> Vec<(u8, NodeStats)
 }
 
 /// PerCpuArray 的每个条目是「每 CPU 一份」，求和才是全局计数。
-fn aggregate(map: &PerCpuArray<MapData, StatsCounters>) -> StatsCounters {
+pub(crate) fn aggregate(map: &PerCpuArray<MapData, StatsCounters>) -> StatsCounters {
     let mut sum = StatsCounters::zeroed();
     let Ok(values) = map.get(&0u32, 0) else {
         return sum;

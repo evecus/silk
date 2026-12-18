@@ -386,6 +386,16 @@ pub struct General {
     /// 内核）；`false` 关闭。
     #[serde(default)]
     pub redirect_peer: Option<bool>,
+    /// Read-only API panel listen address (`"host:port"`, `":port"`).
+    /// Empty (default) = disabled. Serves the embedded single-page panel at
+    /// `/` and JSON under `/api/*`, e.g. `api: ":9095"` → http://ip:9095.
+    #[serde(default)]
+    pub api: String,
+    /// Panel password. Mandatory when `api` is set (validation refuses to
+    /// start an unauthenticated panel). `POST /login` exchanges it for an
+    /// HttpOnly cookie; API clients may also send `Authorization: Bearer`.
+    #[serde(default, rename = "api-secret")]
+    pub api_secret: String,
 }
 
 fn default_udp_workers() -> u8 {
@@ -1011,6 +1021,12 @@ pub fn validate(config: &Config) -> Result<()> {
         }
     }
 
+    // The panel is fail-closed: a listen address without a secret would
+    // expose the connection table to anyone who can reach the port.
+    if !config.general.api.is_empty() && config.general.api_secret.is_empty() {
+        bail!("general.api is set but general.api-secret is empty (refusing to start an unauthenticated panel)");
+    }
+
     // Parses upstream / remote / default (schemes, ports, hostnames).
     crate::dnsup::DnsSpec::from_config(&config.dns)?;
 
@@ -1253,6 +1269,18 @@ route:
         assert!(parse(&w("nope:\n      - a")).is_err());
         assert!(parse(&w("bypass: [qbittorrent]\n    hy2: [system.slice/qbittorrent.service]")).is_err());
         assert!(parse(&w("qbittorrent: hy2")).is_err());
+    }
+
+    #[test]
+    fn api_requires_secret() {
+        let ok = parse("general: {api: ':9095', api-secret: pw}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
+        assert_eq!(ok.general.api, ":9095");
+        assert_eq!(ok.general.api_secret, "pw");
+        // Fail-closed: a listen address without a secret is refused.
+        assert!(parse("general: {api: ':9095'}\ndns: {upstream: '1.1.1.1:53'}\n").is_err());
+        // Disabled by default and unknown fields rejected.
+        assert!(parse("general: {}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap().general.api.is_empty());
+        assert!(parse("general: {api: ':9095', api-secret: pw, api-key: x}\ndns: {upstream: '1.1.1.1:53'}\n").is_err());
     }
 
     #[test]

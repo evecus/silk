@@ -36,7 +36,8 @@ hex = "0.4"
 base64 = "0.22"
 brotli-decompressor = "4"
 # VLESS XHTTP packet-up / stream-up — hyper h2/h1 客户端（移植自 ant）
-hyper = { version = "1", features = ["http1", "http2", "client"] }
+# API 面板也用 hyper server（http1）。
+hyper = { version = "1", features = ["http1", "http2", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "http1", "http2"] }
 http-body-util = "0.1"
 futures = "0.3"

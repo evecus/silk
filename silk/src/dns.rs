@@ -129,6 +129,19 @@ impl DnsEngine {
         tracing::info!(count = restored, "dns cache restored");
     }
 
+    /// Query-cache entry count, for the API panel.
+    pub async fn cache_len(&self) -> usize {
+        self.cache.lock().await.map.len()
+    }
+
+    /// Fake-IP pool occupancy: `(used, capacity, enabled)`, for the panel.
+    pub fn fakeip_stats(&self) -> (u64, u64, bool) {
+        match &self.fakeip {
+            Some((pool, _)) => (pool.used() as u64, pool.capacity(), true),
+            None => (0, 0, false),
+        }
+    }
+
     /// Write cache changes (and drop expired entries) to the store in one
     /// transaction. No-op without a store.
     pub async fn flush(&self) {
