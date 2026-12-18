@@ -196,13 +196,13 @@ no remote DNS round-trip delays the first packet.
 
 ## API panel (read-only)
 
-Set `general.api` (listen address) and `general.api-secret` (password) to
+Set `general.api` (port or `host:port`) and, optionally, `general.api-secret` (password) to
 enable a small read-only web panel, e.g.:
 
 ```yaml
 general:
-  api: ":9095"
-  api-secret: "change-me"
+  api: 9095              # port only: 0.0.0.0 if `lan` is set, else 127.0.0.1
+  api-secret: "change-me"  # optional; omit for no login
 ```
 
 Point a browser at `http://<box>:9095/` — three tabs, 2 s polling, no
@@ -286,13 +286,13 @@ never leak to `dns.upstream`.
 
 ## API panel (read-only)
 
-Set `general.api` (listen address) and `general.api-secret` (password) to
+Set `general.api` (port or `host:port`) and, optionally, `general.api-secret` (password) to
 enable a small read-only web panel, e.g.:
 
 ```yaml
 general:
-  api: ":9095"
-  api-secret: "change-me"
+  api: 9095              # port only: 0.0.0.0 if `lan` is set, else 127.0.0.1
+  api-secret: "change-me"  # optional; omit for no login
 ```
 
 Point a browser at `http://<box>:9095/` — three tabs, 2 s polling, no

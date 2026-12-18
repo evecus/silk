@@ -361,15 +361,18 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| "direct".into()),
             rule_counts,
         };
-        tokio::spawn(api::serve(
-            config.general.api.clone(),
-            config.general.api_secret.clone(),
-            maps.clone(),
-            log_buffer.clone(),
-            Some(dns.clone()),
-            rules.clone(),
-            info,
-        ));
+        let bind = api::resolve_bind(&config.general.api, lan.is_some())?;
+        if config.general.api_secret.is_empty() {
+            tracing::warn!(bind = %bind, "api panel has no api-secret: unauthenticated");
+        }
+        let secret = config.general.api_secret.clone();
+        let (a_maps, a_logs, a_dns, a_rules) =
+            (maps.clone(), log_buffer.clone(), Some(dns.clone()), rules.clone());
+        tokio::spawn(async move {
+            if let Err(e) = api::serve(bind, secret, a_maps, a_logs, a_dns, a_rules, info).await {
+                tracing::error!("api panel stopped: {e:#}");
+            }
+        });
     }
     let tcp_ctx = Arc::new(relay::TcpCtx {
         nodes: nodes.clone(),

@@ -5,7 +5,7 @@
 //!   GET /api/connections  — the live FLOW_TRACK connection table
 //!   GET /api/logs?after=N — incremental log lines from the ring buffer
 //!
-//! Auth: `general.api-secret` (mandatory when `general.api` is set).
+//! Auth: `general.api-secret` (optional; empty = no authentication).
 //! `POST /login {"secret": ...}` sets an HttpOnly cookie; API clients may
 //! also send `Authorization: Bearer <token>`. The token is random per run
 //! and lives only in memory. The panel HTML is embedded via `include_str!`.
@@ -97,6 +97,25 @@ impl From<&ConfigKeys> for RuleCounts {
     }
 }
 
+/// Resolve `general.api` into a bindable `host:port`. Accepts `9095`,
+/// `:9095` or a full `host:port`. With no host: 0.0.0.0 when a LAN
+/// interface is configured, otherwise 127.0.0.1.
+pub fn resolve_bind(spec: &str, has_lan: bool) -> Result<String> {
+    let spec = spec.trim();
+    let default_host = if has_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let port_only = spec.strip_prefix(':').unwrap_or(spec);
+    if !port_only.is_empty() && port_only.bytes().all(|b| b.is_ascii_digit()) {
+        let port: u16 = port_only
+            .parse()
+            .with_context(|| format!("general.api: invalid port {spec:?}"))?;
+        return Ok(format!("{default_host}:{port}"));
+    }
+    match spec.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => Ok(spec.to_string()),
+        _ => anyhow::bail!("general.api: expected a port, \":port\" or \"host:port\", got {spec:?}"),
+    }
+}
+
 /// Bind + serve forever. Called once at startup, after the datapath is up.
 pub async fn serve(
     bind: String,
@@ -166,7 +185,8 @@ async fn handle(state: Arc<Api>, req: Request<Incoming>) -> std::result::Result<
 // ---------- auth ----------
 
 fn authorized<B>(state: &Api, req: &Request<B>) -> bool {
-    token_ok(&state.token, req)
+    // No api-secret configured: the panel is open.
+    state.secret.is_empty() || token_ok(&state.token, req)
 }
 
 /// Token check, decoupled from the state so it is unit-testable without
@@ -403,6 +423,16 @@ fn parse_after(query: Option<&str>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_resolution() {
+        assert_eq!(resolve_bind("9095", true).unwrap(), "0.0.0.0:9095");
+        assert_eq!(resolve_bind(":9095", false).unwrap(), "127.0.0.1:9095");
+        assert_eq!(resolve_bind("10.0.0.1:80", false).unwrap(), "10.0.0.1:80");
+        assert_eq!(resolve_bind("[::]:9095", false).unwrap(), "[::]:9095");
+        assert!(resolve_bind("abc", true).is_err());
+        assert!(resolve_bind("99999", true).is_err());
+    }
 
     fn req_with(headers: &[(&str, &str)]) -> Request<http_body_util::Empty<Bytes>> {
         let mut b = Request::builder();

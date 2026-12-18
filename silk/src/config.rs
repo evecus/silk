@@ -407,16 +407,35 @@ pub struct General {
     /// 内核）；`false` 关闭。
     #[serde(default)]
     pub redirect_peer: Option<bool>,
-    /// Read-only API panel listen address (`"host:port"`, `":port"`).
-    /// Empty (default) = disabled. Serves the embedded single-page panel at
-    /// `/` and JSON under `/api/*`, e.g. `api: ":9095"` → http://ip:9095.
-    #[serde(default)]
+    /// Read-only API panel listen spec: a bare port (`api: 9095`), `":port"`
+    /// or a full `"host:port"`. When no host is given it binds 0.0.0.0 if a
+    /// LAN interface is configured, otherwise 127.0.0.1. Empty (default) =
+    /// disabled. Serves the embedded single-page panel at `/` and JSON under
+    /// `/api/*`.
+    #[serde(default, deserialize_with = "de_string_or_int")]
     pub api: String,
-    /// Panel password. Mandatory when `api` is set (validation refuses to
-    /// start an unauthenticated panel). `POST /login` exchanges it for an
-    /// HttpOnly cookie; API clients may also send `Authorization: Bearer`.
+    /// Optional panel password. Empty (default) = no authentication. When
+    /// set, `POST /login` exchanges it for an HttpOnly cookie; API clients
+    /// may also send `Authorization: Bearer`.
     #[serde(default, rename = "api-secret")]
     pub api_secret: String,
+}
+
+/// Accepts `api: 9095` (YAML integer) as well as `api: "9095"` / `":9095"`.
+fn de_string_or_int<'de, D>(d: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        S(String),
+        I(u64),
+    }
+    Ok(match V::deserialize(d)? {
+        V::S(s) => s,
+        V::I(i) => i.to_string(),
+    })
 }
 
 fn default_udp_workers() -> u8 {
@@ -1042,10 +1061,9 @@ pub fn validate(config: &Config) -> Result<()> {
         }
     }
 
-    // The panel is fail-closed: a listen address without a secret would
-    // expose the connection table to anyone who can reach the port.
-    if !config.general.api.is_empty() && config.general.api_secret.is_empty() {
-        bail!("general.api is set but general.api-secret is empty (refusing to start an unauthenticated panel)");
+    // Fail early on a malformed panel listen spec.
+    if !config.general.api.trim().is_empty() {
+        crate::api::resolve_bind(&config.general.api, false)?;
     }
 
     // Parses upstream / remote / default (schemes, ports, hostnames).
@@ -1321,12 +1339,16 @@ route:
     }
 
     #[test]
-    fn api_requires_secret() {
+    fn api_secret_optional() {
         let ok = parse("general: {api: ':9095', api-secret: pw}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
         assert_eq!(ok.general.api, ":9095");
         assert_eq!(ok.general.api_secret, "pw");
-        // Fail-closed: a listen address without a secret is refused.
-        assert!(parse("general: {api: ':9095'}\ndns: {upstream: '1.1.1.1:53'}\n").is_err());
+        // Secret is optional; a bare YAML integer port is accepted.
+        let c = parse("general: {api: 9095}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap();
+        assert_eq!(c.general.api, "9095");
+        assert!(c.general.api_secret.is_empty());
+        // Malformed spec is rejected.
+        assert!(parse("general: {api: 'abc'}\ndns: {upstream: '1.1.1.1:53'}\n").is_err());
         // Disabled by default and unknown fields rejected.
         assert!(parse("general: {}\ndns: {upstream: '1.1.1.1:53'}\n").unwrap().general.api.is_empty());
         assert!(parse("general: {api: ':9095', api-secret: pw, api-key: x}\ndns: {upstream: '1.1.1.1:53'}\n").is_err());

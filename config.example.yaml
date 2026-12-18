@@ -19,12 +19,12 @@ general:
   # always stay in sync.
   #mark: 0x2027
 
-  # 只读 API 面板监听地址("host:port",如 ":9095")。不写 = 不启动。
-  # 面板含 总览/连接/日志 三页,浏览器访问 http://<ip>:9095/,JSON 接口
-  # 在 /api/*(overview / connections / logs)。必须配合 api-secret。
-  #api: ":9095"
-  # 面板密码。POST /login 换取 HttpOnly cookie,API 客户端也可用
-  # Authorization: Bearer(登录后页面会保持会话)。配了 api 就必须配它。
+  # 只读 API 面板监听。可写端口(api: 9095)、":9095" 或完整 "host:port"。
+  # 只写端口时:配置了 lan 网卡 → 监听 0.0.0.0,否则 → 127.0.0.1。不写 = 不启动。
+  # 浏览器访问 http://<ip>:9095/,JSON 接口在 /api/*(overview / connections / logs)。
+  #api: 9095
+  # 面板密码(可选)。不写 = 无需登录。配了则 POST /login 换取 HttpOnly cookie,
+  # API 客户端也可用 Authorization: Bearer。
   #api-secret: "change-me"
 
   # [方案一] 每流判决缓存（默认 true）：同一条流的后续包直接复用内核里
