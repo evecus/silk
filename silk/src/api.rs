@@ -24,7 +24,7 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
 use silk_ebpf_common::{IPPROTO_TCP, IPPROTO_UDP, TCP_STATE_CLOSING, VERDICT_BLOCK, VERDICT_DIRECT, VERDICT_NODE_BASE, VERDICT_PROXY};
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -263,9 +263,16 @@ impl TapStatus for Resp {
 
 /// `::ffff:a.b.c.d` → dotted quad; anything else prints as IPv6.
 fn ip_str(bytes: &[u8; 16]) -> String {
-    match Ipv6Addr::from(*bytes).to_ipv4_mapped() {
-        Some(v4) => v4.to_string(),
-        None => Ipv6Addr::from(*bytes).to_string(),
+    ip_addr(bytes).to_string()
+}
+
+/// FlowKey stores every address as a 16-byte IPv6 value, with IPv4 kept in
+/// v4-mapped form. Recover the IpAddr so the DNS reverse map can look it up.
+fn ip_addr(bytes: &[u8; 16]) -> IpAddr {
+    let v6 = Ipv6Addr::from(*bytes);
+    match v6.to_ipv4_mapped() {
+        Some(v4) => IpAddr::V4(v4),
+        None => IpAddr::V6(v6),
     }
 }
 
@@ -358,6 +365,7 @@ async fn overview(state: &Api) -> Resp {
 async fn connections(state: &Api) -> Resp {
     let maps = state.maps.clone();
     let node_names = state.info.node_names.clone();
+    let dns = state.dns.clone();
     let rows = tokio::task::spawn_blocking(move || {
         let now = crate::maintenance::monotonic_ns();
         let guard = maps.blocking_lock();
@@ -367,9 +375,16 @@ async fn connections(state: &Api) -> Resp {
                 continue;
             };
             let verdict = entry.verdict;
+            // Reverse-map the destination to a domain when DNS saw the name:
+            // fake-IP pool for synthetic addresses, name cache for real ones.
+            let host = dns
+                .as_ref()
+                .and_then(|d| d.domain_of(ip_addr(&key.dst_ip)))
+                .unwrap_or_default();
             out.push(json!({
                 "src": ip_str(&key.src_ip), "sport": key.sport,
                 "dst": ip_str(&key.dst_ip), "dport": key.dport,
+                "host": host,
                 "proto": proto_str(key.proto),
                 "verdict": verdict,
                 "node": if verdict >= VERDICT_NODE_BASE {

@@ -12,7 +12,7 @@ use crate::route::{SharedRules, StaticMaps, Verdict};
 use crate::store::{DnsRow, Store};
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
@@ -140,6 +140,21 @@ impl DnsEngine {
             Some((pool, _)) => (pool.used() as u64, pool.capacity(), true),
             None => (0, 0, false),
         }
+    }
+
+    /// Reverse-map a connection's destination address back to its domain, for
+    /// the connections panel. Two sources, covering both DNS modes:
+    ///   * fake-IP on: the client dials a synthetic address from the pool, so
+    ///     ask the pool which name it handed that address out for;
+    ///   * fake-IP off: the client dials the real answer address, which the
+    ///     DNS engine recorded in the name cache when it answered the query.
+    /// `domain_of` refreshes the pool entry's idle timer; harmless here since
+    /// an entry that still has live connections is by definition in use.
+    pub fn domain_of(&self, ip: IpAddr) -> Option<String> {
+        if let Some(name) = self.names.lookup(ip) {
+            return Some(name);
+        }
+        self.fakeip.as_ref().and_then(|(pool, _)| pool.domain_of(ip))
     }
 
     /// Write cache changes (and drop expired entries) to the store in one

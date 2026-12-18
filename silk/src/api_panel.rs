@@ -36,6 +36,7 @@ th{font-size:11px;color:var(--mut);text-align:left;padding:8px 10px;border-botto
 td{padding:6px 10px;border-bottom:1px solid #2a2a2c;font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap}
 tr:last-child td{border-bottom:none}
 .node{font-weight:600}.n-direct{color:var(--mut);font-weight:400}.n-block{color:var(--warn)}.n-proxy{color:var(--acc)}
+.host{color:var(--fg);max-width:220px;overflow:hidden;text-overflow:ellipsis}.host-none{color:var(--mut)}
 .fbar{display:flex;gap:6px;margin:8px 0 0}
 .fbar button{background:var(--card);border:1px solid var(--bd);color:var(--mut);border-radius:6px;padding:4px 12px;font-size:12px;cursor:pointer}
 .fbar button.on{color:var(--fg);border-color:var(--acc)}
@@ -67,7 +68,7 @@ tr:last-child td{border-bottom:none}
       <button data-f="direct">直连</button>
       <button data-f="block">阻断</button>
     </div>
-    <table><thead><tr><th>源</th><th>目的</th><th>节点</th><th>协议</th><th>状态</th><th>存活</th></tr></thead>
+    <table><thead><tr><th>源</th><th>目的</th><th>域名</th><th>节点</th><th>协议</th><th>状态</th><th>存活</th></tr></thead>
     <tbody id="connBody"></tbody></table>
     <div class="err" id="connErr"></div>
   </div>
@@ -127,10 +128,11 @@ async function pollConns(){
     $('#connErr').textContent=`共 ${d.connections.length} 条，显示 ${rows.length} 条`;
     $('#connBody').innerHTML=rows.slice(0,300).map(c=>{
       const cls=c.verdict===2?'n-block':c.verdict===0?'n-direct':'n-proxy';
-      return `<tr><td>${c.src}:${c.sport}</td><td>${c.dst}:${c.dport}</td>
+      const host=c.host?`<td class="host" title="${esc(c.host)}">${esc(c.host)}</td>`:'<td class="host-none">—</td>';
+      return `<tr><td>${c.src}:${c.sport}</td><td>${c.dst}:${c.dport}</td>${host}
         <td class="${cls}">${esc(c.node)}</td><td>${c.proto}</td>
         <td>${c.closing?'closing':'open'}</td><td>${age(c.age_s)}</td></tr>`;}).join('')
-      ||'<tr><td colspan="6" style="color:var(--mut)">无连接</td></tr>';
+      ||'<tr><td colspan="7" style="color:var(--mut)">无连接</td></tr>';
   }catch(e){if(e!==0)$('#connErr').textContent='加载失败'}
 }
 
