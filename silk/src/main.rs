@@ -8,6 +8,7 @@
 #![allow(clippy::type_complexity)]
 
 mod api;
+mod api_panel;
 mod bpf_raw;
 mod cgroup;
 mod compiled;

@@ -34,7 +34,7 @@ use crate::log_buffer::LogBuffer;
 use crate::route::{ConfigKeys, StaticMaps};
 
 /// Panel page, embedded at compile time.
-pub const PANEL_HTML: &str = include_str!("api_panel.html");
+use crate::api_panel::PANEL_HTML;
 
 /// Login page shown when the panel is requested without a valid session.
 const LOGIN_HTML: &str = r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
