@@ -21,7 +21,7 @@ use hyper::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
 use silk_ebpf_common::{IPPROTO_TCP, IPPROTO_UDP, TCP_STATE_CLOSING, VERDICT_BLOCK, VERDICT_DIRECT, VERDICT_NODE_BASE, VERDICT_PROXY};
 use std::net::Ipv6Addr;
@@ -148,6 +148,7 @@ pub async fn serve(
         let st = state.clone();
         tokio::spawn(async move {
             let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
                 .header_read_timeout(Some(Duration::from_secs(10)))
                 .serve_connection(io, service_fn(move |req| {
                     let st = st.clone();
