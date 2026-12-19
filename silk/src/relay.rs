@@ -15,7 +15,7 @@
 use crate::fakeip::FakeIpPool;
 use crate::listener::{create_reply_socket, orig_dst_tcp};
 use crate::names::NameCache;
-use crate::outbound::{BoxStream, Nodes, UdpUpstream};
+use crate::outbound::{BoxStream, Nodes, Route, UdpUpstream};
 use crate::route::{SharedRules, StaticMaps, Verdict};
 use crate::sniffer;
 use anyhow::{Context, Result};
@@ -167,8 +167,25 @@ async fn handle_tcp(mut conn: TcpStream, client: SocketAddr, ctx: Arc<TcpCtx>) -
         Some(_) => None,
         None => ctx.maps.lock().await.flow_verdict(client, orig, false),
     };
-    let (node_idx, outbound) = ctx.nodes.pick(sniffed_node.or(kernel_node), ctx.default)?;
-    let outbound = outbound.clone();
+    let (node_idx, outbound) = match ctx.nodes.pick(sniffed_node.or(kernel_node), ctx.default)? {
+        Route::Proxy(i, o) => (i, o),
+        // A group currently set to `block`.
+        Route::Block => {
+            tracing::trace!("group selects block; dropping tcp flow");
+            return Ok(());
+        }
+        // A group currently set to `direct`: relay locally. A fake address
+        // cannot be dialled, so its domain is resolved first.
+        Route::Direct => {
+            tracing::trace!("group selects direct; tcp flow relayed locally");
+            let dst = match (&domain, fake) {
+                (Some(d), true) => SocketAddr::new(ctx.dns.resolve_direct(d).await?, orig.port()),
+                _ => orig,
+            };
+            let up = dial_direct(dst).await?;
+            return relay(conn, up, early).await;
+        }
+    };
     // A fake address cannot be dialled: the name is mandatory for it.
     let dial_name = if fake {
         domain.clone()
@@ -344,6 +361,8 @@ pub struct UdpCtx {
     pub sniff: bool,
     /// Dial the exit with a sniffed name (fake-IP flows always do).
     pub dial_by_domain: bool,
+    /// Resolves a fake address's domain when its group routes `direct`.
+    pub dns: Arc<crate::dns::DnsEngine>,
 }
 
 /// [方案二] 一组并行 UDP 监听 socket：每个 socket 一条独立 recvmsg 线程 +
@@ -607,7 +626,26 @@ async fn create_udp_flow(
         Some(_) => None,
         None => ctx.maps.lock().await.flow_verdict(client, orig, true),
     };
-    let (node_idx, outbound) = ctx.nodes.pick(named_node.or(kernel_node), ctx.default)?;
+    let (node_idx, outbound) = match ctx.nodes.pick(named_node.or(kernel_node), ctx.default)? {
+        Route::Proxy(i, o) => (i, o),
+        Route::Block => {
+            tracing::trace!("group selects block; dropping udp flow");
+            return Ok(None);
+        }
+        Route::Direct => {
+            tracing::trace!("group selects direct; udp flow relayed locally");
+            let dst = match (&domain, fake) {
+                (Some(d), true) => SocketAddr::new(ctx.dns.resolve_direct(d).await?, orig.port()),
+                _ => orig,
+            };
+            return Ok(Some(UdpFlow {
+                upstream: UdpUpstream::direct(dst).await?,
+                reply: create_reply_socket(orig)?,
+                client,
+                domain: None,
+            }));
+        }
+    };
     // Only a name we are sure of is dialled; no DNS-memory guess for UDP.
     let dial_name = if fake || ctx.dial_by_domain {
         domain

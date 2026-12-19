@@ -14,6 +14,9 @@ const FAKEIP: TableDefinition<u32, (&str, u64)> = TableDefinition::new("fakeip")
 /// (qname, qtype) -> (expiry as unix seconds, raw DNS response)
 const DNS: TableDefinition<(&str, u16), (u64, &[u8])> = TableDefinition::new("dns_cache");
 
+/// group name -> selected outbound name
+const GROUPS: TableDefinition<&str, &str> = TableDefinition::new("group_select");
+
 const META_FAKEIP_RANGE: &str = "fakeip_range";
 
 pub struct Store {
@@ -49,6 +52,7 @@ impl Store {
             txn.open_table(META)?;
             txn.open_table(FAKEIP)?;
             txn.open_table(DNS)?;
+            txn.open_table(GROUPS)?;
         }
         txn.commit()?;
         Ok(Arc::new(Store { db }))
@@ -102,6 +106,30 @@ impl Store {
             for row in puts {
                 t.insert(row.ip, (row.domain.as_str(), row.seq))?;
             }
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    // ── group selections ─────────────────────────────────────────────────
+
+    /// Saved `(group, selected outbound)` pairs.
+    pub fn group_load(&self) -> Result<Vec<(String, String)>> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(GROUPS)?;
+        let mut rows = Vec::new();
+        for item in t.iter()? {
+            let (k, v) = item?;
+            rows.push((k.value().to_string(), v.value().to_string()));
+        }
+        Ok(rows)
+    }
+
+    /// Remember that `group` selects `member`.
+    pub fn group_set(&self, group: &str, member: &str) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            w.open_table(GROUPS)?.insert(group, member)?;
         }
         w.commit()?;
         Ok(())
@@ -188,6 +216,26 @@ mod tests {
         assert!(s.fakeip_load("198.51.100.0/24").unwrap().is_empty());
         assert!(s.fakeip_load("198.51.100.0/24").unwrap().is_empty());
         assert!(s.fakeip_load(range).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn group_selection_roundtrip() {
+        let path = temp_path("group");
+        {
+            let s = Store::open(&path).unwrap();
+            assert!(s.group_load().unwrap().is_empty());
+            s.group_set("auto", "hy2").unwrap();
+            s.group_set("auto", "direct").unwrap();
+            s.group_set("other", "block").unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let mut rows = s.group_load().unwrap();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [("auto".to_string(), "direct".to_string()), ("other".to_string(), "block".to_string())]
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -196,6 +196,11 @@ async fn main() -> Result<()> {
     let host_resolver = Arc::new(dnsup::HostResolver::new(dns_spec.default.clone()));
     let mut servers: Vec<SocketAddr> = Vec::new();
     for node in &config.nodes {
+        if node.is_group() {
+            // A group has no server; keep `servers` index-aligned with `nodes`.
+            servers.push(SocketAddr::from(([0, 0, 0, 0], 0)));
+            continue;
+        }
         servers.push(resolve_server(node, &host_resolver).await?);
     }
 
@@ -326,6 +331,18 @@ async fn main() -> Result<()> {
         lan::start(&lan_rules, &node_names, &maps).await?;
     }
 
+    // Selections made from the panel in a previous run win over `default`.
+    if let Some(st) = &store {
+        match st.group_load() {
+            Ok(rows) if !rows.is_empty() => {
+                let n = nodes.restore_selections(&rows);
+                tracing::info!(restored = n, "group selections restored");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %logsafe::err(&e), "group selections unreadable"),
+        }
+    }
+
     let names = Arc::new(names::NameCache::new());
     let dns = Arc::new(dns::DnsEngine::new(
         dns_spec,
@@ -366,10 +383,18 @@ async fn main() -> Result<()> {
             tracing::warn!(bind = %bind, "api panel has no api-secret: unauthenticated");
         }
         let secret = config.general.api_secret.clone();
-        let (a_maps, a_logs, a_dns, a_rules) =
-            (maps.clone(), log_buffer.clone(), Some(dns.clone()), rules.clone());
+        let (a_maps, a_logs, a_dns, a_rules, a_nodes, a_store) = (
+            maps.clone(),
+            log_buffer.clone(),
+            Some(dns.clone()),
+            rules.clone(),
+            nodes.clone(),
+            store.clone(),
+        );
         tokio::spawn(async move {
-            if let Err(e) = api::serve(bind, secret, a_maps, a_logs, a_dns, a_rules, info).await {
+            if let Err(e) =
+                api::serve(bind, secret, a_maps, a_logs, a_dns, a_rules, a_nodes, a_store, info).await
+            {
                 tracing::error!("api panel stopped: {e:#}");
             }
         });
@@ -395,6 +420,7 @@ async fn main() -> Result<()> {
         fakeip: fake_pool.clone(),
         sniff: config.sniff.enable,
         dial_by_domain: config.sniff.dial_by_domain,
+        dns: dns.clone(),
     });
     tracing::debug!(
         sniff = config.sniff.enable,

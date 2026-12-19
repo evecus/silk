@@ -71,6 +71,28 @@ proxy namespace, where sk_lookup hands it to the transparent listeners in
 this process. Userspace reads the verdict back from `FLOW_TRACK` to pick the
 node, so no outbound is hard-wired.
 
+### Policy groups
+
+A `type: group` node selects among other outbounds — real nodes, `direct` or
+`block` (no nesting). It is addressed like any node (`route` verdicts,
+`wan.cgroups`, `wan.user`, `lan`), so the kernel sends its flows to userspace
+(`VERDICT_NODE_BASE + index`), where the relay resolves the group's *current*
+selection per flow: a node dials through it, `direct` relays locally from a
+control-plane socket, `block` drops. Because the group, not its member, is what
+the kernel records, switching applies to the next new connection without
+touching any map. Domain rules pointing at a group follow the selection for DNS
+too (`block` → NXDOMAIN, `direct` → domestic resolver and no fake IP).
+
+The panel's *策略组* tab lists groups and switches them; the same is available
+over the API (a JSON `Content-Type` is required):
+
+```
+GET  /api/groups
+POST /api/groups/select   {"group": "auto", "outbound": "hy2"}
+```
+
+With `dns.store` set, the selection survives restarts.
+
 ### Domain routing
 
 eBPF never inspects domain strings. The DNS engine matches domain rules

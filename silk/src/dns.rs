@@ -109,8 +109,8 @@ impl DnsEngine {
                 (rules.match_domain(&row.qname), rules.default)
             };
             let key = (row.qname.clone(), row.qtype);
-            let verdict = rule.unwrap_or(default);
-            if rule == Some(Verdict::Block) || self.would_fake(&row.qname, row.qtype, verdict) {
+            let verdict = self.nodes.effective(rule.unwrap_or(default));
+            if rule.map(|v| self.nodes.effective(v)) == Some(Verdict::Block) || self.would_fake(&row.qname, row.qtype, verdict) {
                 self.cache.lock().await.dirty.insert(key); // delete from the store
                 continue;
             }
@@ -338,11 +338,20 @@ impl DnsEngine {
             let rules = self.rules.lock().await;
             (rules.match_domain(qname), rules.default)
         };
-        let buf = match rule {
+        // A group stands for its current selection when choosing the resolver
+        // (`rule` itself stays the group, so DOMAIN_ROUTE keeps sending its
+        // traffic to userspace and a later switch applies immediately).
+        let buf = match rule.map(|v| self.nodes.effective(v)) {
+            // A group switched to block: refuse, but do not cache so that
+            // switching back takes effect at once.
+            Some(Verdict::Block) if rule != Some(Verdict::Block) => return Ok(nxdomain(payload)),
             Some(Verdict::Block) => nxdomain(payload),
             Some(Verdict::Direct) => self.query_direct(payload).await?,
             Some(Verdict::Node(n)) => self.query_proxied_or_direct(payload, n).await?,
-            None => self.query_unmatched(payload, default, maps).await?,
+            None => {
+                self.query_unmatched(payload, self.nodes.effective(default), maps)
+                    .await?
+            }
         };
 
         // 3. remember names + publish the domain verdict.
@@ -371,6 +380,7 @@ impl DnsEngine {
             let rules = self.rules.lock().await;
             rules.match_domain(qname).unwrap_or(rules.default)
         };
+        let verdict = self.nodes.effective(verdict);
         if !self.would_fake(qname, qtype, verdict) {
             return None;
         }
@@ -429,6 +439,25 @@ impl DnsEngine {
             Verdict::Node(n) if self.remote.is_some() => self.query_remote(payload, n).await,
             _ => self.query_direct(payload).await,
         }
+    }
+
+    /// Resolve `domain` to one address through the domestic resolver (used
+    /// when a group routes a fake-IP flow `direct`, where only the name is
+    /// known). IPv4 is preferred.
+    pub async fn resolve_direct(&self, domain: &str) -> Result<IpAddr> {
+        for qtype in [1u16, 28] {
+            let resp = self.query_direct(&dnsup::build_query(domain, qtype)).await?;
+            if let Some(ip) = answer_ips(&resp).into_iter().next() {
+                return Ok(ip);
+            }
+        }
+        Err(anyhow!("no address for {domain}"))
+    }
+
+    /// Drop every cached answer (a group switch can change which resolver a
+    /// domain should use).
+    pub async fn clear_cache(&self) {
+        self.cache.lock().await.map.clear();
     }
 
     /// Domestic resolver: marked sockets, direct path.

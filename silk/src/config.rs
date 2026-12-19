@@ -479,6 +479,10 @@ pub enum NodeConfig {
     Hysteria2(Hysteria2),
     #[serde(rename = "vless")]
     Vless(Box<Vless>),
+    /// Policy group: a named selector over other nodes / `direct` / `block`.
+    /// The active member is switched at runtime (API panel).
+    #[serde(rename = "group")]
+    Group(Group),
 }
 
 impl NodeConfig {
@@ -487,6 +491,7 @@ impl NodeConfig {
             NodeConfig::Socks(c) => &c.name,
             NodeConfig::Hysteria2(c) => &c.name,
             NodeConfig::Vless(c) => &c.name,
+            NodeConfig::Group(c) => &c.name,
         }
     }
 
@@ -495,6 +500,7 @@ impl NodeConfig {
             NodeConfig::Socks(_) => "socks",
             NodeConfig::Hysteria2(_) => "hysteria2",
             NodeConfig::Vless(_) => "vless",
+            NodeConfig::Group(_) => "group",
         }
     }
 
@@ -503,8 +509,30 @@ impl NodeConfig {
             NodeConfig::Socks(c) => &c.server,
             NodeConfig::Hysteria2(c) => &c.server,
             NodeConfig::Vless(c) => &c.server,
+            // A group dials nothing itself.
+            NodeConfig::Group(_) => "",
         }
     }
+
+    pub fn is_group(&self) -> bool {
+        matches!(self, NodeConfig::Group(_))
+    }
+}
+
+/// `type: group` — a selector over other outbounds.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub name: String,
+    /// Selectable outbounds: names of non-group nodes, or the built-ins
+    /// `direct` / `block`. (`members` is accepted as an alias.)
+    #[serde(default, alias = "members")]
+    pub outbounds: Vec<String>,
+    /// Initially selected outbound (default: the first one). A selection
+    /// changed from the panel is remembered in `dns.store` when configured,
+    /// and wins over this value on restart.
+    #[serde(default)]
+    pub default: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -942,7 +970,7 @@ pub fn validate(config: &Config) -> Result<()> {
         if !seen.insert(name.to_string()) {
             bail!("duplicate node name {name:?}");
         }
-        if n.server().trim().is_empty() {
+        if !n.is_group() && n.server().trim().is_empty() {
             bail!("node {name:?} ({}): server is empty", n.type_name());
         }
         if let NodeConfig::Vless(v) = n {
@@ -985,6 +1013,36 @@ pub fn validate(config: &Config) -> Result<()> {
             {
                 bail!("node {name:?} (vless): reality only supports xhttp stream-one (got {mode:?})");
             }
+        }
+    }
+
+    // Groups: members must be built-ins or real (non-group) nodes.
+    for n in &config.nodes {
+        let NodeConfig::Group(g) = n else { continue };
+        let name = g.name.trim();
+        if g.outbounds.is_empty() {
+            bail!("group {name:?}: outbounds is empty");
+        }
+        let mut members = std::collections::HashSet::new();
+        for m in &g.outbounds {
+            let m = m.trim();
+            let is_real = config
+                .nodes
+                .iter()
+                .any(|x| !x.is_group() && x.name().trim() == m);
+            if !(is_builtin_verdict(m) || is_real) {
+                if seen.contains(m) {
+                    bail!("group {name:?}: member {m:?} is a group (groups cannot be nested)");
+                }
+                bail!("group {name:?}: unknown member {m:?} (expected direct, block or a node name)");
+            }
+            if !members.insert(m.to_ascii_lowercase()) {
+                bail!("group {name:?}: duplicate member {m:?}");
+            }
+        }
+        let d = g.default.trim();
+        if !d.is_empty() && !g.outbounds.iter().any(|m| m.trim().eq_ignore_ascii_case(d)) {
+            bail!("group {name:?}: default {d:?} is not one of its outbounds");
         }
     }
 
@@ -1370,7 +1428,7 @@ route:
         let c = parse(include_str!("../../config.example.yaml")).unwrap();
         assert_eq!(
             c.node_names(),
-            ["socks", "hy2", "vless", "vless-xhttp", "vless-reality"]
+            ["socks", "hy2", "vless", "vless-xhttp", "vless-reality", "auto"]
         );
         assert_eq!(
             c.final_verdict(&c.node_names()).unwrap(),
@@ -1451,5 +1509,42 @@ route:
         let r = Rule::parse("source, /a,b.json ,hy2").unwrap();
         assert_eq!(r.value, "/a,b.json");
         assert_eq!(r.verdict, "hy2");
+    }
+
+    #[test]
+    fn group_nodes_parse_and_validate() {
+        let base = "general: {}\ndns: {upstream: '1.1.1.1:53'}\nnode:\n  - {type: socks, server: '1.2.3.4:1080', name: a}\n  - {type: socks, server: '1.2.3.5:1080', name: b}\n";
+        let ok = parse(&format!(
+            "{base}  - {{type: group, name: g, outbounds: [a, b, direct, block], default: b}}\nroute:\n  - domain,example.com,g\n  - final,g\n"
+        ))
+        .unwrap();
+        assert_eq!(ok.node_names(), ["a", "b", "g"]);
+        assert_eq!(ok.final_verdict(&ok.node_names()).unwrap(), crate::route::Verdict::Node(2));
+        // `members` is an alias and a group may be used by wan/lan policies.
+        parse(&format!(
+            "{base}  - {{type: group, name: g, members: [a, direct]}}\nlan:\n  g: [192.168.1.5]\n"
+        ))
+        .unwrap();
+
+        for (bad, why) in [
+            ("{type: group, name: g, outbounds: []}", "empty"),
+            ("{type: group, name: g}", "missing outbounds"),
+            ("{type: group, name: g, outbounds: [a, nope]}", "unknown member"),
+            ("{type: group, name: g, outbounds: [a, a]}", "duplicate member"),
+            ("{type: group, name: g, outbounds: [a, DIRECT, direct]}", "duplicate builtin"),
+            ("{type: group, name: g, outbounds: [a], default: b}", "default not a member"),
+            ("{type: group, name: a, outbounds: [direct]}", "duplicate name"),
+            ("{type: group, name: direct, outbounds: [a]}", "reserved name"),
+            ("{type: group, name: g, outbounds: [a], server: x}", "unknown field"),
+        ] {
+            assert!(parse(&format!("{base}  - {bad}\n")).is_err(), "{why} must be rejected");
+        }
+        // No nesting, in either order.
+        let nested = format!(
+            "{base}  - {{type: group, name: g1, outbounds: [a]}}\n  - {{type: group, name: g2, outbounds: [g1, b]}}\n"
+        );
+        assert!(parse(&nested).is_err());
+        // A group-only config (members direct/block) is fine.
+        parse("general: {}\ndns: {upstream: '1.1.1.1:53'}\nnode:\n  - {type: group, name: g, outbounds: [direct, block]}\n").unwrap();
     }
 }

@@ -269,7 +269,7 @@ impl HostResolver {
     }
 }
 
-fn build_query(host: &str, qtype: u16) -> Vec<u8> {
+pub(crate) fn build_query(host: &str, qtype: u16) -> Vec<u8> {
     let id: u16 = rand::random();
     let mut q = Vec::with_capacity(host.len() + 18);
     q.extend_from_slice(&id.to_be_bytes());

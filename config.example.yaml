@@ -149,6 +149,19 @@ node:
     reality_short_id: 0123456789abcdef
     # flow: xtls-rprx-vision      # 可选流控
 
+  # 策略组:type: group,在已有节点 / direct / block 之间切换出站。
+  # 组名和普通节点一样,可写进 route 的 verdict、wan.cgroups / wan.user / lan 的目标。
+  # 当前选中项可在 API 面板的「策略组」页即时切换(也可 POST /api/groups/select);
+  # 切换只影响之后新建的连接。配置了 dns.store 时,面板上的选择会保存,重启后优先于 default。
+  # 注意:
+  #   · 组不能嵌套(outbounds 只能是普通节点名、direct、block);
+  #   · 指向组的流量始终经过用户态,所以选 direct 时比内核直连略慢,但切换即时生效;
+  #   · 选 block 时,命中该组的域名规则 DNS 直接返回 NXDOMAIN。
+  - type: group
+    name: auto
+    outbounds: [hy2, vless, direct, block]   # members 是同义写法
+    default: hy2                             # 可选,默认第一个
+
 
 dns:
   # 上游 DNS 写成 URL,协议由前缀决定,每种协议有默认端口(要改才写 :端口):
@@ -250,7 +263,7 @@ sniff:
 route:
   - cidr,10.0.0.0/8,direct
   - domain,cn,direct
-  - source,/etc/silk/geosite-google.json,hy2
+  - source,/etc/silk/geosite-google.json,auto     # 指向策略组,面板上切换
   - binary,/etc/silk/cn-domain,vless
   - port,25,block
   - final,hy2

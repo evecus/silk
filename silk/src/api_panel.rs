@@ -43,6 +43,16 @@ tr:last-child td{border-bottom:none}
 #log{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px 12px;margin-top:8px;font:12px ui-monospace,Menlo,monospace;height:60vh;overflow-y:auto;white-space:pre-wrap;word-break:break-all}
 #log .l{padding:1px 0;color:var(--fg)}#log .muted{color:var(--mut)}
 .err{color:var(--warn);font-size:12px;padding:6px 0;min-height:1.2em}
+.grp{margin-top:10px}
+.grp h3{display:flex;justify-content:space-between;align-items:baseline;font-size:14px;color:var(--fg);font-weight:600}
+.grp h3 small{color:var(--mut);font-weight:400;font-size:12px}
+.opts{display:flex;flex-wrap:wrap;gap:8px}
+.opts button{background:var(--card2);border:1px solid var(--bd);color:var(--fg);border-radius:8px;padding:8px 16px;font-size:13px;cursor:pointer;min-width:84px}
+.opts button:hover{border-color:var(--acc)}
+.opts button.on{border-color:var(--acc);background:#0a84ff33;color:#fff;font-weight:600}
+.opts button.o-direct{color:var(--ok)}.opts button.o-block{color:var(--warn)}
+.opts button:disabled{opacity:.6;cursor:wait}
+.hint{color:var(--mut);font-size:12px;margin-top:8px}
 </style>
 </head>
 <body>
@@ -50,6 +60,7 @@ tr:last-child td{border-bottom:none}
 <nav>
   <button data-p="overview" class="on">总览</button>
   <button data-p="connections">连接</button>
+  <button data-p="groups">策略组</button>
   <button data-p="logs">日志</button>
 </nav>
 <main>
@@ -71,6 +82,10 @@ tr:last-child td{border-bottom:none}
     <table><thead><tr><th>源</th><th>目的</th><th>域名</th><th>节点</th><th>协议</th><th>状态</th><th>存活</th></tr></thead>
     <tbody id="connBody"></tbody></table>
     <div class="err" id="connErr"></div>
+  </div>
+  <div class="page" id="p-groups">
+    <div id="groupList"></div>
+    <div class="err" id="groupErr"></div>
   </div>
   <div class="page" id="p-logs">
     <div id="log" class="muted">等待日志…</div>
@@ -96,7 +111,7 @@ async function pollOverview(){
   try{
     const d=await j('/api/overview');
     $('#dot').classList.remove('bad');
-    $('#bind').textContent='总览 · 连接 · 日志';
+    $('#bind').textContent='总览 · 连接 · 策略组 · 日志';
     $('#dp').innerHTML=[['LAN',d.datapath.lan||'—'],['WAN',d.datapath.wan||'—'],
       ['mark',d.datapath.mark?'0x'+d.datapath.mark.toString(16):'—'],
       ['规则世代',d.datapath.generation],['兜底(final)',d.datapath.final]]
@@ -136,6 +151,32 @@ async function pollConns(){
   }catch(e){if(e!==0)$('#connErr').textContent='加载失败'}
 }
 
+let grpBusy=false;
+async function pollGroups(){
+  if(grpBusy)return;
+  try{
+    const d=await j('/api/groups');
+    $('#groupErr').textContent='';
+    $('#groupList').innerHTML=d.groups.length?d.groups.map(g=>
+      `<div class="card grp"><h3><span>${esc(g.name)}</span><small>当前：${esc(g.selected)}</small></h3>
+       <div class="opts">${g.outbounds.map(o=>
+         `<button class="o-${esc(o)} ${o===g.selected?'on':''}" data-g="${encodeURIComponent(g.name)}" data-o="${encodeURIComponent(o)}">${esc(o)}</button>`).join('')}</div></div>`).join('')
+      +'<div class="hint">切换立即生效，只影响之后新建的连接；已建立的连接保持原出站。</div>'
+      :'<div class="card grp"><div class="kv" style="color:var(--mut)">未配置策略组（node 列表里加 type: group）</div></div>';
+  }catch(e){if(e!==0)$('#groupErr').textContent='加载失败'}
+}
+$('#groupList').addEventListener('click',async ev=>{
+  const b=ev.target.closest('button[data-g]');if(!b||b.classList.contains('on'))return;
+  grpBusy=true;b.disabled=true;
+  try{
+    const r=await fetch('/api/groups/select',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({group:decodeURIComponent(b.dataset.g),outbound:decodeURIComponent(b.dataset.o)})});
+    if(r.status===401){location.reload();return}
+    if(!r.ok){const t=await r.json().catch(()=>({}));$('#groupErr').textContent='切换失败：'+(t.error||r.status)}
+  }catch(e){$('#groupErr').textContent='切换失败'}
+  grpBusy=false;pollGroups();
+});
+
 let logCursor=0,logInit=false;
 async function pollLogs(){
   try{
@@ -155,6 +196,7 @@ async function pollLogs(){
 
 pollOverview();setInterval(pollOverview,2000);
 pollConns();setInterval(pollConns,2000);
+pollGroups();setInterval(pollGroups,3000);
 pollLogs();setInterval(pollLogs,1500);
 </script>
 </body>

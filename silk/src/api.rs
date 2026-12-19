@@ -1,9 +1,12 @@
-//! Minimal read-only REST API + single-page panel.
+//! Minimal REST API + single-page panel.
 //!
-//! Three JSON endpoints backed by the kernel maps and shared engine state:
-//!   GET /api/overview     — interfaces, counters, per-node traffic, DNS stats
-//!   GET /api/connections  — the live FLOW_TRACK connection table
-//!   GET /api/logs?after=N — incremental log lines from the ring buffer
+//! JSON endpoints backed by the kernel maps and shared engine state:
+//!   GET  /api/overview     — interfaces, counters, per-node traffic, DNS stats
+//!   GET  /api/connections  — the live FLOW_TRACK connection table
+//!   GET  /api/logs?after=N — incremental log lines from the ring buffer
+//!   GET  /api/groups       — `type: group` nodes, their members and selection
+//!   POST /api/groups/select {"group": "...", "outbound": "..."}
+//!                          — switch a group's active outbound (the only write)
 //!
 //! Auth: `general.api-secret` (optional; empty = no authentication).
 //! `POST /login {"secret": ...}` sets an HttpOnly cookie; API clients may
@@ -65,6 +68,9 @@ pub struct Api {
     logs: Arc<LogBuffer>,
     dns: Option<Arc<crate::dns::DnsEngine>>,
     rules: crate::route::SharedRules,
+    nodes: Arc<crate::outbound::Nodes>,
+    /// Where group selections are remembered (None = memory only).
+    store: Option<Arc<crate::store::Store>>,
     /// Static facts from the startup config.
     info: Info,
 }
@@ -116,6 +122,7 @@ pub fn resolve_bind(spec: &str, has_lan: bool) -> Result<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Bind + serve forever. Called once at startup, after the datapath is up.
 pub async fn serve(
     bind: String,
@@ -124,6 +131,8 @@ pub async fn serve(
     logs: Arc<LogBuffer>,
     dns: Option<Arc<crate::dns::DnsEngine>>,
     rules: crate::route::SharedRules,
+    nodes: Arc<crate::outbound::Nodes>,
+    store: Option<Arc<crate::store::Store>>,
     info: Info,
 ) -> Result<()> {
     let mut token = [0u8; 16];
@@ -135,6 +144,8 @@ pub async fn serve(
         logs,
         dns,
         rules,
+        nodes,
+        store,
         info,
     });
     let listener = TcpListener::bind(&bind)
@@ -178,6 +189,8 @@ async fn handle(state: Arc<Api>, req: Request<Incoming>) -> std::result::Result<
         ("GET", "/api/overview") => overview(&state).await,
         ("GET", "/api/connections") => connections(&state).await,
         ("GET", "/api/logs") => logs(&state, req.uri().query()),
+        ("GET", "/api/groups") => groups(&state),
+        ("POST", "/api/groups/select") => select_group(&state, req).await,
         _ => error(StatusCode::NOT_FOUND, "not found"),
     };
     Ok(resp)
@@ -364,7 +377,22 @@ async fn overview(state: &Api) -> Resp {
 
 async fn connections(state: &Api) -> Resp {
     let maps = state.maps.clone();
-    let node_names = state.info.node_names.clone();
+    // A group shows as "group → current outbound".
+    let selected: std::collections::HashMap<String, String> = state
+        .nodes
+        .groups()
+        .into_iter()
+        .map(|g| (g.name, g.selected))
+        .collect();
+    let node_names: Vec<String> = state
+        .info
+        .node_names
+        .iter()
+        .map(|n| match selected.get(n) {
+            Some(sel) => format!("{n} → {sel}"),
+            None => n.clone(),
+        })
+        .collect();
     let dns = state.dns.clone();
     let rows = tokio::task::spawn_blocking(move || {
         let now = crate::maintenance::monotonic_ns();
@@ -411,6 +439,66 @@ async fn connections(state: &Api) -> Resp {
     .await
     .unwrap_or_default();
     json_resp(json!({ "connections": rows }))
+}
+
+fn groups(state: &Api) -> Resp {
+    let list: Vec<Value> = state
+        .nodes
+        .groups()
+        .into_iter()
+        .map(|g| json!({ "name": g.name, "outbounds": g.members, "selected": g.selected }))
+        .collect();
+    json_resp(json!({ "groups": list }))
+}
+
+/// Largest accepted request body for the write endpoint.
+const MAX_BODY: usize = 4096;
+
+async fn select_group(state: &Api, req: Request<Incoming>) -> Resp {
+    // Only JSON bodies: a cross-site <form> cannot send this content type
+    // without a CORS preflight, which this server never grants. That keeps
+    // the endpoint safe from CSRF when no api-secret is configured.
+    let is_json = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("application/json"));
+    if !is_json {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content-type must be application/json");
+    }
+    let body = match http_body_util::Limited::new(req.into_body(), MAX_BODY).collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(_) => return error(StatusCode::BAD_REQUEST, "bad or oversized body"),
+    };
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "invalid json"),
+    };
+    let (Some(group), Some(outbound)) = (
+        v.get("group").and_then(Value::as_str),
+        v.get("outbound").and_then(Value::as_str),
+    ) else {
+        return error(StatusCode::BAD_REQUEST, "expected {\"group\": ..., \"outbound\": ...}");
+    };
+    let chosen = match state.nodes.select(group, outbound) {
+        Ok(c) => c,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    };
+    tracing::info!(group = %group, outbound = %chosen, "group selection changed");
+    // Answers cached under the old selection may have come from a different
+    // resolver; start clean.
+    if let Some(d) = &state.dns {
+        d.clear_cache().await;
+    }
+    if let Some(store) = state.store.clone() {
+        let (g, c) = (group.to_string(), chosen.clone());
+        match tokio::task::spawn_blocking(move || store.group_set(&g, &c)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %crate::logsafe::err(&e), "group selection not saved"),
+            Err(e) => tracing::warn!(error = %e, "group selection save task"),
+        }
+    }
+    json_resp(json!({ "ok": true, "group": group, "selected": chosen }))
 }
 
 fn logs(state: &Api, query: Option<&str>) -> Resp {
