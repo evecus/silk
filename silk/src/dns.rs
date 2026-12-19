@@ -148,6 +148,7 @@ impl DnsEngine {
     ///     ask the pool which name it handed that address out for;
     ///   * fake-IP off: the client dials the real answer address, which the
     ///     DNS engine recorded in the name cache when it answered the query.
+    ///
     /// `domain_of` refreshes the pool entry's idle timer; harmless here since
     /// an entry that still has live connections is by definition in use.
     pub fn domain_of(&self, ip: IpAddr) -> Option<String> {
